@@ -1042,6 +1042,17 @@ export async function fetchHentaiHavenPosts(
 
     const genres = await getAllGenres();
 
+    const toPosts = (rawItems: any[]): BooruPost[] => {
+      const posts = applyHentaiHavenExcludes(
+        rawItems.map((item) => mapApiItemToPost(item, source)),
+        exclude
+      );
+      if (opts.sortBy === 'score') {
+        posts.sort((a, b) => (b.score || 0) - (a.score || 0));
+      }
+      return posts;
+    };
+
     // 1b. If the query matches a known genre or studio as a phrase (even written unquoted):
     // e.g. "Pink Pineapple", "Studio FOW", "Big Breasts", "Hentai School"
     // send the multi-word phrase directly to that term's page without splitting it!
@@ -1053,28 +1064,19 @@ export async function fetchHentaiHavenPosts(
       const wholeMatch = findHentaiHavenGenre(genres, rawClean);
       if (wholeMatch) {
         const items = await fetchGenreItems(wholeMatch.term_id, page);
-        return applyHentaiHavenExcludes(
-          items.map((item) => mapApiItemToPost(item, source)),
-          exclude
-        );
+        return toPosts(items);
       }
     }
 
     // 2. Single token -> genre or title search
     if (include.length === 1) {
       const items = await fetchSingleTokenItems(genres, include[0], page);
-      return applyHentaiHavenExcludes(
-        items.map((item) => mapApiItemToPost(item, source)),
-        exclude
-      );
+      return toPosts(items);
     }
 
     // 3. Multi-token (spaced) search -> AND intersection / OR union
     const items = await fetchMultiTokenItems(genres, include, page);
-    return applyHentaiHavenExcludes(
-      items.map((item) => mapApiItemToPost(item, source)),
-      exclude
-    );
+    return toPosts(items);
   } catch (apiErr: any) {
     console.warn('[HentaiHaven] API error, falling back to HTML:', apiErr?.message || apiErr);
 
@@ -1354,7 +1356,9 @@ export async function resolveHentaiHavenGalleryDetail(
     if (Array.isArray(data.post_authors)) {
       data.post_authors.forEach((a: any) => {
         if (typeof a?.name === 'string' && a.name.trim() && !isHentaiHavenSpamTag(a.name)) {
-          artistTags.push(a.name.trim());
+          const authorName = a.name.trim();
+          artistTags.push(authorName);
+          tagQueries[`artist:${authorName}`] = hentaiHavenTagQuery(authorName, 'artist');
           registerHentaiHavenAuthor(a);
         }
       });

@@ -65,7 +65,7 @@ test('Cum.st leaderboard and service/media controls cannot silently ignore each 
   assert.equal(next.timeRange, 'all');
   assert.equal(next.leaderboardDate, undefined);
   next = applyQuickFilter(emptyOptions.find((o) => o.id === 'week'), { ...next, cumstService: 'fansly' });
-  assert.equal(next.cumstService, 'all');
+  assert.equal(next.cumstService, 'fansly');
   assert.equal(next.cumstMediaType, 'all');
   assert.ok(getSourceQuickFilters(s, 'search', true).every((o) => !['day', 'week', 'month'].includes(o.id)));
 });

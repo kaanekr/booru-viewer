@@ -17,6 +17,12 @@ export const SEXCOM_BASE = 'https://www.sex.com';
 export const SEXCOM_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148';
 
+export function buildSexComChannelUrl(channelId: string, page: number): string {
+  const pageNum = Math.max(1, Math.floor(page || 1));
+  const baseUrl = `${SEXCOM_BASE}/en/channels/${encodeURIComponent(channelId.trim())}`;
+  return pageNum > 1 ? `${baseUrl}?page=${pageNum}` : baseUrl;
+}
+
 export function buildSexComSearchCandidates(baseUrl: string, page: number, keyword: string): string[] {
   const base = (baseUrl || SEXCOM_BASE).replace(/\/$/, '');
   const k = (keyword || '').trim();
@@ -88,8 +94,19 @@ export function parseSexComListing(html: string, source: BooruSource): BooruPost
 
     const durM = c.match(/<time>([^<]*)<\/time>/i);
     const duration = durM ? decodeEntities(durM[1]).trim() : '';
-    const chM = c.match(/data-testid="video-link-to-source-channel"[^>]*>([^<]+)</i);
+    const chM = c.match(/<a\b[^>]*data-testid="video-link-to-source-channel"[^>]*>([^<]+)</i);
     const channel = chM ? decodeEntities(chM[1]).trim() : '';
+    const chHrefM =
+      chM?.[0].match(/\bhref="([^"]*\/en\/channels\/[^"]+)"/i) ||
+      c.match(/\bhref="([^"]*\/en\/channels\/[^"]+)"/i);
+    const chIdM = chHrefM?.[1].match(/\/en\/channels\/([^/?#"']+)/i);
+    let channelId = chIdM ? chIdM[1] : '';
+    try {
+      channelId = decodeURIComponent(channelId).trim();
+    } catch {
+      channelId = channelId.trim();
+    }
+    const tagQueries = channel && channelId ? { [`artist:${channel}`]: `channel:${channelId}` } : undefined;
     const viewsM = c.match(/data-testid="view-count"[\s\S]{0,800}?<span>([^<]*)<\/span>/i);
     const viewsRaw = viewsM ? decodeEntities(viewsM[1]).trim() : '';
     const rateM = c.match(/>([0-9]{1,3})%<\/span>/);
@@ -132,6 +149,7 @@ export function parseSexComListing(html: string, source: BooruSource): BooruPost
         meta: ['video'],
       },
       allTags: [...artist],
+      ...(tagQueries ? { tagQueries } : {}),
       sourceLink: base + decodeEntities(hrefM[1]),
       fileExt: 'mp4',
       createdAt: new Date().toISOString(),

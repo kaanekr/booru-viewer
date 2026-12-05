@@ -14,7 +14,7 @@ import type { BooruPost, BooruSource } from '../types/booru';
 
 export const XVIDEOS_BASE = 'https://www.xvideos.com';
 
-/** Desktop UA for search/list HTML (a mobile UA may return different markup). */
+/** Mobile Safari UA for search/list HTML. */
 export const XVIDEOS_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148';
 
@@ -27,6 +27,27 @@ export function xvideosDatefForTimeRange(timeRange: string | undefined): XVideos
   if (timeRange === '1w') return 'week';
   if (timeRange === '1m') return 'month';
   return 'all';
+}
+
+export type XVideosProfileKind = 'channel' | 'model' | 'pornstar' | 'profile';
+
+const XVIDEOS_PROFILE_SEGMENTS: Record<XVideosProfileKind, string> = {
+  channel: 'channels',
+  model: 'models',
+  pornstar: 'pornstars',
+  profile: 'profiles',
+};
+
+export function buildXVideosProfileUrl(
+  kind: 'channel' | 'model' | 'pornstar' | 'profile',
+  slug: string,
+  page: number,
+  sortBy?: string
+): string {
+  const segment = XVIDEOS_PROFILE_SEGMENTS[kind];
+  const sortSegment = sortBy === 'id' ? 'new' : 'best';
+  const pageIndex = Math.max(0, Math.floor(page || 1) - 1);
+  return `${XVIDEOS_BASE}/${segment}/${encodeURIComponent(slug.trim())}/videos/${sortSegment}/${pageIndex}`;
 }
 
 export function buildXVideosSearchUrl(
@@ -129,6 +150,138 @@ export function extractXVideosBestMonth(html: string): string {
   return m ? m[1] : '';
 }
 
+function safeDecodeUriComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function parseXVideosProfileHref(href: string): { prefix: string; slug: string } | null {
+  const m = href.match(/\/(channels|amateur-channels|pornstars|models|profiles)\/([^/?#"']+)/i);
+  if (!m) return null;
+  const seg = m[1].toLowerCase();
+  const prefix =
+    seg === 'channels' || seg === 'amateur-channels'
+      ? 'channel'
+      : seg === 'pornstars'
+      ? 'pornstar'
+      : seg === 'models'
+      ? 'model'
+      : 'profile';
+  const slug = safeDecodeUriComponent(m[2]).trim();
+  return slug ? { prefix, slug } : null;
+}
+
+function extractXVideosUploaderTagQueries(
+  chunk: string,
+  channelName: string
+): Record<string, string> | undefined {
+  if (!channelName) return undefined;
+  const hrefM =
+    chunk.match(
+      /<a\b[^>]*\bhref=["']([^"']*\/(?:channels|amateur-channels|pornstars|models|profiles)\/[^"']+)["'][^>]*>(?:\s*<span\b[^>]*class=["'][^"']*\bname\b[^"']*["'][^>]*>)?/i
+    ) ||
+    chunk.match(/\bhref=["']([^"']*\/(?:channels|amateur-channels|pornstars|models|profiles)\/[^"']+)["']/i);
+  if (!hrefM) return undefined;
+  const parsed = parseXVideosProfileHref(decodeEntities(hrefM[1]));
+  if (!parsed) return undefined;
+  return { [`artist:${channelName}`]: `${parsed.prefix}:${parsed.slug}` };
+}
+
+export function parseXVideosChannelJson(data: any, fallbackChannel?: string): BooruPost[] {
+  const videos = Array.isArray(data?.videos) ? data.videos : [];
+  if (videos.length === 0) return [];
+  const posts: BooruPost[] = [];
+  const seen = new Set<string>();
+  const normalizeUrl = (raw: unknown): string => {
+    if (typeof raw !== 'string') return '';
+    const url = decodeScriptValue(raw);
+    if (!url) return '';
+    if (url.startsWith('//')) return `https:${url}`;
+    if (url.startsWith('/')) return `${XVIDEOS_BASE}${url}`;
+    return /^https?:\/\//i.test(url) ? url : '';
+  };
+
+  for (const v of videos) {
+    if (!v || v.id == null) continue;
+    const rawId = String(v.id).trim();
+    if (!rawId || seen.has(rawId)) continue;
+
+    const previewUrl = normalizeUrl(v.il ?? v.i ?? v.thumb ?? v.thumbnail);
+    if (!previewUrl) continue;
+
+    const previewVideoUrl = normalizeUrl(v.pvv ?? v.previewVideo ?? v.preview_video) || undefined;
+    const titleRaw =
+      typeof v.tf === 'string'
+        ? v.tf
+        : typeof v.t === 'string'
+        ? v.t
+        : typeof v.title === 'string'
+        ? v.title
+        : '';
+    const title = titleRaw ? decodeEntities(titleRaw).trim() : '';
+
+    const channelRaw =
+      typeof v.pn === 'string'
+        ? v.pn
+        : typeof v.n === 'string'
+        ? v.n
+        : typeof v.channel === 'string'
+        ? v.channel
+        : typeof v.uploader === 'string'
+        ? v.uploader
+        : fallbackChannel || '';
+    const channelName = channelRaw ? decodeEntities(channelRaw).trim() : '';
+    const artist = channelName ? [channelName] : [];
+
+    let tagQueries: Record<string, string> | undefined;
+    if (channelName && typeof v.pu === 'string') {
+      const parsed = parseXVideosProfileHref(decodeScriptValue(v.pu));
+      if (parsed) {
+        tagQueries = { [`artist:${channelName}`]: `${parsed.prefix}:${parsed.slug}` };
+      }
+    }
+
+    const sourceLink = normalizeUrl(v.u ?? v.url) || `${XVIDEOS_BASE}/video${rawId}/_`;
+    const duration = typeof v.d === 'string' ? decodeEntities(v.d).trim() : '';
+    const general = duration ? [`duration:${duration}`] : [];
+
+    seen.add(rawId);
+    posts.push({
+      id: `xv_${rawId}`,
+      sourceId: 'xvideos',
+      sourceName: 'XVideos',
+      title: title || undefined,
+      previewUrl,
+      previewVideoUrl,
+      sampleUrl: previewUrl,
+      originalUrl: '',
+      width: 1280,
+      height: 720,
+      aspectRatio: 16 / 9,
+      rating: 'e',
+      score: 0,
+      favCount: 0,
+      tags: {
+        artist,
+        character: [],
+        copyright: [],
+        general,
+        meta: ['video'],
+      },
+      allTags: [...artist, ...general],
+      ...(tagQueries ? { tagQueries } : {}),
+      sourceLink,
+      fileExt: 'mp4',
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  return posts;
+}
+
 /**
  * Extracts cards from search/listing HTML. Every card is a video
  * (the site is video-only; there are no photos).
@@ -199,6 +352,7 @@ export function parseXVideosListing(html: string, source: BooruSource): BooruPos
 
     const href = decodeEntities(hrefM[1]);
     const artist = profile ? [profile] : [];
+    const tagQueries = extractXVideosUploaderTagQueries(c, profile);
 
     seen.add(dataId);
     posts.push({
@@ -228,6 +382,7 @@ export function parseXVideosListing(html: string, source: BooruSource): BooruPos
         meta: ['video'],
       },
       allTags: [...artist],
+      ...(tagQueries ? { tagQueries } : {}),
       sourceLink: `${base}${href}`,
       fileExt: 'mp4',
       createdAt: new Date().toISOString(),
@@ -297,6 +452,7 @@ export function parseXVideosListing(html: string, source: BooruSource): BooruPos
     }
     const width = Math.round((height * 16) / 9);
     const artist = profile ? [profile] : [];
+    const tagQueries = extractXVideosUploaderTagQueries(c, profile);
 
     seen.add(key);
     posts.push({
@@ -323,6 +479,7 @@ export function parseXVideosListing(html: string, source: BooruSource): BooruPos
         meta: ['video'],
       },
       allTags: [...artist],
+      ...(tagQueries ? { tagQueries } : {}),
       sourceLink: `${base}${href}`,
       fileExt: 'mp4',
       createdAt: new Date().toISOString(),

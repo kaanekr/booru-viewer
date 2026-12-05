@@ -59,20 +59,70 @@ export function pornhubPeriodForTimeRange(timeRange: string | undefined): Pornhu
 }
 
 export function buildPornhubSearchUrl(
-  page: number,
   query: string,
-  ordering?: PornhubOrdering,
-  period?: PornhubPeriod,
-  tag?: string
+  page: number,
+  opts?: { sortBy?: string; timeRange?: string }
 ): string {
   const qp = new URLSearchParams();
   qp.set('search', (query || '').trim());
+  const o =
+    opts?.sortBy === 'id'
+      ? 'mr'
+      : opts?.sortBy === 'score'
+      ? 'mv'
+      : opts?.sortBy === 'rating'
+      ? 'tr'
+      : '';
+  if (o) {
+    qp.set('o', o);
+    if (o === 'mv' || o === 'tr') {
+      const t =
+        opts?.timeRange === '1w'
+          ? 'w'
+          : opts?.timeRange === '1m'
+          ? 'm'
+          : opts?.timeRange === 'all'
+          ? 'a'
+          : '';
+      if (t) qp.set('t', t);
+    }
+  }
   qp.set('page', String(Math.max(1, Math.floor(page || 1))));
-  qp.set('thumbsize', 'medium');
-  if (ordering) qp.set('ordering', ordering);
-  if (period && ordering) qp.set('period', period);
-  if (tag) qp.set('tags[]', tag);
-  return `${PORNHUB_API_BASE}/search?${qp.toString()}`;
+  return `${PORNHUB_BASE}/video/search?${qp.toString()}`;
+}
+
+export function buildPornhubProfileCandidates(
+  kind: 'channel' | 'pornstar' | 'model' | 'user',
+  slug: string,
+  page: number,
+  sortBy?: string
+): string[] {
+  const cleanSlug = encodeURIComponent(slug.trim());
+  const pageNum = Math.max(1, Math.floor(page || 1));
+  const o =
+    sortBy === 'id' ? 'mr' : sortBy === 'score' ? 'mv' : sortBy === 'rating' ? 'tr' : '';
+  const qp = new URLSearchParams();
+  if (pageNum > 1) qp.set('page', String(pageNum));
+  if (o) qp.set('o', o);
+  const qs = qp.toString() ? `?${qp.toString()}` : '';
+
+  const pornstarUrls = [
+    `${PORNHUB_BASE}/pornstar/${cleanSlug}/videos/upload${qs}`,
+    `${PORNHUB_BASE}/pornstar/${cleanSlug}${qs}`,
+  ];
+  const modelUrls = [
+    `${PORNHUB_BASE}/model/${cleanSlug}/videos${qs}`,
+    `${PORNHUB_BASE}/model/${cleanSlug}${qs}`,
+  ];
+  const channelUrls = [
+    `${PORNHUB_BASE}/channels/${cleanSlug}/videos${qs}`,
+    `${PORNHUB_BASE}/channels/${cleanSlug}${qs}`,
+  ];
+
+  if (kind === 'channel') return channelUrls;
+  if (kind === 'pornstar') return pornstarUrls;
+  if (kind === 'model') return modelUrls;
+  return [...pornstarUrls, ...modelUrls, ...channelUrls];
 }
 
 function normalizeTag(s: string): string {
@@ -399,6 +449,27 @@ export function parsePornhubHtmlListing(html: string, source: BooruSource): Boor
     if (durM) generalTags.push(`duration:${durM[1].trim()}`);
     if (viewsM) generalTags.push(`views:${viewsM[1].trim()}`);
 
+    const uploaderM = c.match(
+      /<a\b[^>]*\bhref=["'](?:https?:\/\/[^/'"]+)?\/(channels|pornstar|model)\/([^/?#"']+)[^"']*["'][^>]*>([\s\S]*?)<\/a>/i
+    );
+    let artist: string[] = [];
+    let tagQueries: Record<string, string> | undefined;
+    if (uploaderM) {
+      const uploaderName = decodeHtmlEntities(uploaderM[3].replace(/<[^>]*>/g, '')).trim();
+      const seg = uploaderM[1].toLowerCase();
+      const prefix = seg === 'channels' ? 'channel' : seg;
+      let slug = uploaderM[2];
+      try {
+        slug = decodeURIComponent(slug);
+      } catch {}
+      if (uploaderName) {
+        artist = [uploaderName];
+        if (slug) {
+          tagQueries = { [`artist:${uploaderName}`]: `${prefix}:${slug}` };
+        }
+      }
+    }
+
     const previewThumbs =
       generatePornhubSequentialThumbs(poster) ||
       generatePornhubSequentialThumbs(thumb) ||
@@ -424,13 +495,14 @@ export function parsePornhubHtmlListing(html: string, source: BooruSource): Boor
       favCount: 0,
       rating: 'e',
       tags: {
-        artist: [],
+        artist,
         character: [],
         copyright: [],
         general: generalTags,
         meta: ['video'],
       },
-      allTags: generalTags,
+      allTags: [...artist, ...generalTags],
+      ...(tagQueries ? { tagQueries } : {}),
       sourceLink: `${PORNHUB_BASE}/view_video.php?viewkey=${vkey}`,
       fileExt: 'mp4',
       createdAt: new Date().toISOString(),

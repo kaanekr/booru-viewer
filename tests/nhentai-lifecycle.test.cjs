@@ -60,7 +60,7 @@ test('buildNHentaiApiCandidates builds v2 feed, popular and search urls accordin
   // Dedicated fast endpoint for today's popular (94ms, far faster than the query=* search)
   const today = nh.buildNHentaiApiCandidates(1, '', 'popular-today');
   assert.equal(today[0], 'https://nhentai.net/api/v2/galleries/popular');
-  assert.equal(nh.buildNHentaiApiCandidates(2, '', 'popular-today').length, 0);
+  assert.equal(nh.buildNHentaiApiCandidates(2, '', 'popular-today')[0], 'https://nhentai.net/api/v2/search?query=*&sort=popular-today&page=2');
 
   const popularPage3 = nh.buildNHentaiApiCandidates(3, '', 'popular-week');
   assert.equal(popularPage3[0], 'https://nhentai.net/api/v2/search?query=*&sort=popular-week&page=3');

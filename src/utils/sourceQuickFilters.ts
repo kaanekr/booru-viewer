@@ -96,12 +96,12 @@ export function applyQuickFilter(option: SourceQuickFilter, filter: SearchFilter
     if (option.id === 'videos') next.cumstMediaType = 'all';
     if (option.id === 'onlyfans' || option.id === 'fansly') next.cumstService = 'all';
   }
-  // Cum.st's popular endpoint ignores service/type filters. Switching either
-  // side resets the incompatible side instead of lighting a no-op button.
-  if (option.id === 'videos' || option.id === 'onlyfans' || option.id === 'fansly') {
+  // Cum.st's popular endpoint supports service filters (onlyfans/fansly) but
+  // ignores media type (videos). Switching either side resets the incompatible side.
+  if (option.id === 'videos') {
     next.sortBy = 'id'; next.timeRange = 'all'; next.leaderboardDate = undefined;
   } else if (['day', 'week', 'month'].includes(option.id)) {
-    next.cumstMediaType = 'all'; next.cumstService = 'all';
+    next.cumstMediaType = 'all';
   }
   return next;
 }

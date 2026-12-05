@@ -20,17 +20,20 @@ function getSiteSession(): SiteSessionApi | null {
   return cachedSiteSession;
 }
 import {
+  buildXVideosProfileUrl,
   buildXVideosSearchCandidates,
   buildXVideosSearchUrl,
   extractXVideosBestMonth,
+  parseXVideosChannelJson,
   parseXVideosListing,
   parseXVideosTags,
   xvideosDatefForTimeRange,
   XVIDEOS_BASE,
   XVIDEOS_UA,
 } from './xvideos';
-import type { XVideosDatef, XVideosSort } from './xvideos';
+import type { XVideosDatef, XVideosProfileKind, XVideosSort } from './xvideos';
 import {
+  buildXhamsterProfileCandidates,
   buildXhamsterSearchCandidates,
   buildXhamsterSearchUrl,
   parseXhamsterListing,
@@ -42,16 +45,19 @@ import {
 } from './xhamster';
 import type { XHamsterDate, XHamsterSort } from './xhamster';
 import {
+  buildPornhubProfileCandidates,
   buildPornhubSearchUrl,
   mapPornhubVideoToPost,
   parsePornhubHtmlListing,
   parsePornhubVideoTags,
   pornhubPeriodForTimeRange,
+  PORNHUB_API_BASE,
   PORNHUB_BASE,
   PORNHUB_UA,
 } from './pornhub';
 import type { PornhubOrdering, PornhubVideo } from './pornhub';
 import {
+  buildSexComChannelUrl,
   buildSexComSearchCandidates,
   parseSexComListing,
   excludePremiumPosts,
@@ -78,6 +84,8 @@ import {
 } from './nhentai';
 
 const USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148';
+const DESKTOP_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+const REALBOORU_PAGE_SIZE = 42;
 const RULE34_AUTH_ERROR = 'Rule34 requires your own API key and user_id. Set them in Settings → Sources → Rule34.xxx → Account & API (rule34.xxx/index.php?page=account&s=options).';
 
 /** UI/booru tag labels use underscores; RedGifs search text uses spaces. */
@@ -116,13 +124,36 @@ function videoSearchText(value: string): string {
   return value.replace(/[_\s]+/g, ' ').trim();
 }
 
-function parseVideoSearch(query: string) {
+export type VideoProfileKind = 'channel' | 'creator' | 'pornstar' | 'model' | 'profile' | 'user';
+
+export interface VideoSearchProfile {
+  kind: VideoProfileKind;
+  slug: string;
+  raw: string;
+}
+
+function parseVideoSearch(query: string, userFilter?: string) {
   const keywords: string[] = [];
   const tags: string[] = [];
   const excludedTags: string[] = [];
+  let profile: VideoSearchProfile | undefined;
+
   for (const token of splitSearchTags(query)) {
     const excluded = token.startsWith('-');
     const term = excluded ? token.slice(1) : token;
+    const profileMatch = !excluded ? term.match(/^(channel|creator|pornstar|model|profile|user):(.+)$/i) : null;
+    if (profileMatch) {
+      const kind = profileMatch[1].toLowerCase() as VideoProfileKind;
+      const raw = profileMatch[2].replace(/"/g, '').trim();
+      if (raw) {
+        profile = {
+          kind,
+          raw,
+          slug: raw.toLowerCase().replace(/[\s_]+/g, '-'),
+        };
+      }
+      continue;
+    }
     const isTag = /^tag:/i.test(term);
     const text = videoSearchText((isTag ? term.slice(4) : term).replace(/"/g, ''));
     if (!text) continue;
@@ -130,7 +161,55 @@ function parseVideoSearch(query: string) {
     else if (isTag) tags.push(text);
     else keywords.push(text);
   }
-  return { keywords, tags, excludedTags };
+
+  if (!profile && userFilter && userFilter.trim()) {
+    const raw = userFilter.trim().replace(/^"|"$/g, '').trim();
+    if (raw) {
+      profile = {
+        kind: 'user',
+        raw,
+        slug: raw.toLowerCase().replace(/[\s_]+/g, '-'),
+      };
+    }
+  }
+
+  return { keywords, tags, excludedTags, profile };
+}
+
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replace(/&#0?39;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+function mapRule34TagCategory(type: unknown): TagCategory {
+  const raw = typeof type === 'string' ? type.trim().toLowerCase() : '';
+  if (raw === 'artist' || raw === 'character' || raw === 'copyright' || raw === 'meta') {
+    return raw;
+  }
+  if (raw === 'metadata') {
+    return 'meta';
+  }
+  return 'general';
+}
+
+function mapMoebooruCategory(typeNum: unknown): TagCategory {
+  switch (Number(typeNum)) {
+    case 1:
+    case 5:
+      return 'artist';
+    case 3:
+      return 'copyright';
+    case 4:
+      return 'character';
+    case 6:
+      return 'meta';
+    default:
+      return 'general';
+  }
 }
 
 function mapDanbooruCategory(catNum: number): TagCategory {
@@ -304,11 +383,31 @@ export class BooruApiService {
     const activeSource = source || this.currentSource;
     const parts: string[] = [];
 
+    const isClassicBooru =
+      activeSource.type === 'gelbooru' ||
+      activeSource.type === 'moebooru' ||
+      activeSource.type === 'danbooru' ||
+      activeSource.type === 'realbooru';
+
     // Base user tags
     if (filter.tags && filter.tags.length > 0) {
       filter.tags.forEach((t) => {
         const trimmed = t.trim();
-        if (trimmed) parts.push(trimmed);
+        if (!trimmed) return;
+        if (!isClassicBooru) {
+          parts.push(trimmed);
+          return;
+        }
+        for (const token of trimmed.match(/(?:"[^"]*(?:"|$)|[^\s"])+/g) ?? []) {
+          const negated = token.startsWith('-');
+          const body = negated ? token.slice(1) : token;
+          if (body.startsWith('"') && body.endsWith('"') && body.length >= 2) {
+            const normalized = body.slice(1, -1).trim().replace(/\s+/g, '_');
+            if (normalized) parts.push(`${negated ? '-' : ''}${normalized}`);
+          } else {
+            parts.push(token);
+          }
+        }
       });
     }
 
@@ -318,11 +417,13 @@ export class BooruApiService {
     }
 
     // User / Artist / Creator (RedGifs user search runs on a separate endpoint;
-    // XVideos/XHamster/Pornhub have no profile-page search, the username is searched as a plain word)
+    // video sources parse user:<name> into a profile lookup)
     if (filter.user && filter.user.trim()) {
       if (activeSource.type === 'cumst') {
         if (!filter.cumstCreator) parts.push(`creator:${quoteSearchTag(filter.user)}`);
-      } else if (activeSource.type === 'xvideos' || activeSource.type === 'xhamster' || activeSource.type === 'pornhub' || activeSource.type === 'sexcom' || activeSource.type === 'hentaihaven' || activeSource.type === 'nhentai') {
+      } else if (activeSource.type === 'xvideos' || activeSource.type === 'xhamster' || activeSource.type === 'pornhub' || activeSource.type === 'sexcom') {
+        parts.push(`user:${quoteSearchTag(filter.user)}`);
+      } else if (activeSource.type === 'hentaihaven' || activeSource.type === 'nhentai') {
         parts.push(filter.user.trim());
       } else if (activeSource.type !== 'redgifs') {
         parts.push(`user:${filter.user.trim()}`);
@@ -411,7 +512,7 @@ export class BooruApiService {
         parts.push('sort:recent');
       } else if (activeSource.type === 'gelbooru' || activeSource.type === 'realbooru') {
         parts.push('sort:id:desc');
-      } else if (activeSource.type === 'moebooru') {
+      } else if (activeSource.type === 'moebooru' || activeSource.type === 'danbooru') {
         parts.push('order:id_desc');
       } else {
         parts.push('order:id');
@@ -574,7 +675,7 @@ export class BooruApiService {
       } else if (source.type === 'pornhub') {
         return await this.fetchPornhubPosts(source, page, limit, tags, includeBlacklisted, filter);
       } else if (source.type === 'sexcom') {
-        return await this.fetchSexComPosts(source, page, limit, tags, includeBlacklisted);
+        return await this.fetchSexComPosts(source, page, limit, tags, includeBlacklisted, filter);
       } else if (source.type === 'hentaihaven') {
         return await this.fetchHentaiHavenPosts(source, page, limit, tags, includeBlacklisted, filter);
       } else if (source.type === 'nhentai') {
@@ -1096,9 +1197,10 @@ export class BooruApiService {
     tags: string,
     includeBlacklisted: boolean = false
   ): Promise<BooruPost[]> {
+    void limit;
     const cleanTags = tags.trim();
-    // Realbooru lists 42 posts per page (pid=0, 42, 84, ...)
-    const pid = (page - 1) * 42;
+    // Realbooru desktop listing serves 42 posts per page (pid=0, 42, 84, ...)
+    const pid = Math.max(0, (Math.max(1, page) - 1) * REALBOORU_PAGE_SIZE);
     const queryParams = new URLSearchParams({
       page: 'post',
       s: 'list',
@@ -1111,7 +1213,7 @@ export class BooruApiService {
     const url = `${source.baseUrl}/index.php?${queryParams.toString()}`;
     const response = await fetchBooru(url, {
       headers: {
-        'User-Agent': USER_AGENT,
+        'User-Agent': DESKTOP_USER_AGENT,
         Referer: `${source.baseUrl}/`,
         Accept: 'text/html,application/xhtml+xml',
       },
@@ -1420,7 +1522,15 @@ export class BooruApiService {
     // RedGifs doesn't know the '-tag' exclusion syntax; includes/excludes are split
     // and excluded ones are filtered client-side without being sent to the server
     const normTag = (t: string) => t.toLowerCase().replace(/\s+/g, '_');
-    const tokens = cleanTags.split(/\s+/).filter(Boolean);
+    const normalizeUserToken = (t: string): string => {
+      const neg = t.startsWith('-');
+      const body = neg ? t.slice(1) : t;
+      if (body.startsWith('@') && body.length > 1) {
+        return `${neg ? '-' : ''}user:${body.slice(1)}`;
+      }
+      return t;
+    };
+    const tokens = cleanTags.split(/\s+/).filter(Boolean).map(normalizeUserToken);
     const excludeTags = tokens.filter((t) => t.startsWith('-')).map((t) => normTag(t.replace(/^-+/, ''))).filter(Boolean);
     // '-niche:<id>' exclusions match post.niches
     const nicheExcludes = excludeTags
@@ -1497,10 +1607,18 @@ export class BooruApiService {
         return `https://api.redgifs.com/v2/feeds/home?page=${targetPage}&count=${targetCount}`;
       }
     };
+    const userOrder =
+      filter?.sortBy === 'id'
+        ? 'latest'
+        : filter?.sortBy === 'score'
+        ? 'top'
+        : 'trending';
+    const buildUserSearchUrl = (ord: string) =>
+      `https://api.redgifs.com/v2/users/${encodeURIComponent(searchUsername)}/search?page=${page}&count=${count}&order=${ord}&type=g`;
     const searchUrl = searchUsername
-      ? `https://api.redgifs.com/v2/users/${encodeURIComponent(searchUsername)}/search?page=${page}&count=${count}&order=latest&type=g`
+      ? buildUserSearchUrl(userOrder)
       : nicheId
-      ? `https://api.redgifs.com/v2/niches/${encodeURIComponent(nicheId)}/gifs?count=${count}&page=${page}`
+      ? `https://api.redgifs.com/v2/niches/${encodeURIComponent(nicheId)}/gifs?count=${count}&page=${page}${filter?.sortBy === 'id' ? '&order=latest' : ''}`
       : isRecommendedFeed
       ? (redgifsFeedUrl
           ? buildCapturedFeedPageUrl(redgifsFeedUrl, page, count)
@@ -1509,30 +1627,52 @@ export class BooruApiService {
       ? `https://api.redgifs.com/v2/gifs/search?type=g&order=${order}&count=${count}&page=${page}&tags=${encodeURIComponent(includeTags)}`
       : `https://api.redgifs.com/v2/gifs/search?type=g&order=${order}&count=${count}&page=${page}`;
 
-    const response = isRecommendedFeed
-      ? await this.fetchRedGifsApi(searchUrl, redgifsUserToken, { direct: true, userAgent: redgifsUserAgent })
-      : await this.fetchAuthenticatedRedGifs(searchUrl);
-
-    if (!response.ok) {
-      const errText = await response.text().catch(() => '');
-      if (isRecommendedFeed && response.status === 401) {
-        if (/WrongSender/i.test(errText)) {
-          throw new Error('RedGifs rejected the token for this network/IP (WrongSender). Keep the same VPN/network as login or sign in again in Settings → Sources.');
+    let response: Response;
+    let data: any = null;
+    let gifs: any[] = [];
+    if (searchUsername && userOrder === 'trending') {
+      let primaryOk = false;
+      try {
+        response = await this.fetchAuthenticatedRedGifs(searchUrl);
+        if (response.ok) {
+          data = await response.json();
+          gifs = Array.isArray(data.gifs) ? data.gifs : [];
+          primaryOk = gifs.length > 0;
         }
-        void sess?.saveSiteSession?.('redgifs', { bearerToken: '', feedUrl: '' });
-        throw new Error('RedGifs session expired or requires user login. Sign in to RedGifs in Settings → Sources.');
+      } catch {
+        primaryOk = false;
       }
-      if (response.status === 404 && searchUsername) {
-        throw new Error(`RedGifs user not found: ${searchUsername}`);
+      if (!primaryOk) {
+        response = await this.fetchAuthenticatedRedGifs(buildUserSearchUrl('latest'));
       }
-      if (response.status === 404 && nicheId) {
-        throw new Error(`RedGifs category not found: ${nicheId}`);
-      }
-      throw new Error(`RedGifs API error (${response.status}): ${errText}`);
+    } else {
+      response = isRecommendedFeed
+        ? await this.fetchRedGifsApi(searchUrl, redgifsUserToken, { direct: true, userAgent: redgifsUserAgent })
+        : await this.fetchAuthenticatedRedGifs(searchUrl);
     }
 
-    const data = await response.json();
-    const gifs = Array.isArray(data.gifs) ? data.gifs : [];
+    if (!data) {
+      if (!response!.ok) {
+        const errText = await response!.text().catch(() => '');
+        if (isRecommendedFeed && response!.status === 401) {
+          if (/WrongSender/i.test(errText)) {
+            throw new Error('RedGifs rejected the token for this network/IP (WrongSender). Keep the same VPN/network as login or sign in again in Settings → Sources.');
+          }
+          void sess?.saveSiteSession?.('redgifs', { bearerToken: '', feedUrl: '' });
+          throw new Error('RedGifs session expired or requires user login. Sign in to RedGifs in Settings → Sources.');
+        }
+        if (response!.status === 404 && searchUsername) {
+          throw new Error(`RedGifs user not found: ${searchUsername}`);
+        }
+        if (response!.status === 404 && nicheId) {
+          throw new Error(`RedGifs category not found: ${nicheId}`);
+        }
+        throw new Error(`RedGifs API error (${response!.status}): ${errText}`);
+      }
+
+      data = await response!.json();
+      gifs = Array.isArray(data.gifs) ? data.gifs : [];
+    }
 
     const posts = this.mapRedGifsGifs(source, gifs);
 
@@ -1734,7 +1874,7 @@ export class BooruApiService {
   ): Promise<BooruPost[]> {
     // XVideos doesn't understand the '-' exclusion syntax; excluded ones are dropped
     // (list cards carry no tag data, so they can't be filtered client-side).
-    const query = parseVideoSearch(tags);
+    const query = parseVideoSearch(tags, filter?.user);
     const k = [...query.keywords, ...query.tags].join(' ');
     void limit;
 
@@ -1758,6 +1898,63 @@ export class BooruApiService {
     const sess = getSiteSession();
     await sess?.initSiteSessions?.();
     const siteCookie = sess?.getSiteCookieHeader?.(source.id) || '';
+    const headers: Record<string, string> = {
+      'User-Agent': XVIDEOS_UA,
+      Referer: `${XVIDEOS_BASE}/`,
+      'Accept-Language': 'en-US,en;q=0.9',
+      Accept: 'text/html,application/xhtml+xml',
+      ...(siteCookie ? { Cookie: siteCookie } : {}),
+    };
+
+    if (query.profile) {
+      const profileKinds: XVideosProfileKind[] =
+        query.profile.kind === 'user' || query.profile.kind === 'creator'
+          ? ['channel', 'pornstar', 'model', 'profile']
+          : [query.profile.kind];
+      let lastProfileError: Error | null = null;
+      let reachedProfile = false;
+      for (const kind of profileKinds) {
+        const profileUrl = buildXVideosProfileUrl(kind, query.profile.slug, page, sb);
+        let response: Response;
+        try {
+          response = await this.fetchWithRetry(
+            profileUrl,
+            { headers: { ...headers, Accept: 'application/json, text/plain, */*' } },
+            1,
+            10000
+          );
+        } catch (e: any) {
+          lastProfileError = e instanceof Error ? e : new Error(String(e));
+          continue;
+        }
+        if (response.status === 404) {
+          lastProfileError = new Error(`XVideos profile not found (404): ${profileUrl}`);
+          continue;
+        }
+        if (!response.ok) {
+          if (response.status === 429) {
+            throw new Error('XVideos rate limit exceeded (429 Too Many Requests). Please wait a while.');
+          }
+          if (response.status >= 500) {
+            throw new Error(`XVideos server overloaded (${response.status} ${response.statusText}).`);
+          }
+          throw new Error(`XVideos error: ${response.status} ${response.statusText}`);
+        }
+        reachedProfile = true;
+        try {
+          const data = await response.json();
+          const posts = parseXVideosChannelJson(data, query.profile.raw);
+          if (posts.length > 0) {
+            return await this.filterBlacklistedPosts(posts, includeBlacklisted);
+          }
+        } catch {
+          // Non-JSON or malformed profile payload: try next profile kind
+        }
+      }
+      if (!reachedProfile && lastProfileError) throw lastProfileError;
+      return [];
+    }
+
     const bestMonth = !k && page > 1 && sort !== 'uploaddate' && sb !== 'recommended'
       ? await this.resolveXVideosBestMonth(source.baseUrl || XVIDEOS_BASE)
       : this.xvideosBestMonth;
@@ -1771,13 +1968,6 @@ export class BooruApiService {
       const slug = encodeURIComponent(query.tags[0].toLowerCase().replace(/\s+/g, '-'));
       candidates.unshift(`${cleanBase}/tags/${slug}${page > 1 ? `/${page - 1}` : ''}`);
     }
-    const headers: Record<string, string> = {
-      'User-Agent': XVIDEOS_UA,
-      Referer: `${XVIDEOS_BASE}/`,
-      'Accept-Language': 'en-US,en;q=0.9',
-      Accept: 'text/html,application/xhtml+xml',
-      ...(siteCookie ? { Cookie: siteCookie } : {}),
-    };
 
     let lastError: Error | null = null;
     let reachedSite = false;
@@ -1831,17 +2021,17 @@ export class BooruApiService {
     page: number,
     limit: number,
     tags: string,
-    includeBlacklisted: boolean = false
+    includeBlacklisted: boolean = false,
+    filter?: SearchFilterConfig
   ): Promise<BooruPost[]> {
     // The site has no sort parameter; keywords are searched as plain text.
-    const k = tags
-      .split(/\s+/)
-      .map((t) => t.trim())
-      .filter(Boolean)
-      .join(' ');
+    const query = parseVideoSearch(tags, filter?.user);
+    const k = [...query.keywords, ...query.tags].join(' ');
     void limit;
 
-    const url = buildSexComSearchCandidates(source.baseUrl || SEXCOM_BASE, page, k)[0];
+    const url = query.profile
+      ? buildSexComChannelUrl(query.profile.raw, page)
+      : buildSexComSearchCandidates(source.baseUrl || SEXCOM_BASE, page, k)[0];
     const headers = {
       'User-Agent': SEXCOM_UA,
       Referer: `${(source.baseUrl || SEXCOM_BASE).replace(/\/$/, '')}/`,
@@ -1985,7 +2175,7 @@ export class BooruApiService {
     filter?: SearchFilterConfig
   ): Promise<BooruPost[]> {
     // XHamster does not understand '-' exclusions; excluded terms are dropped
-    const query = parseVideoSearch(tags);
+    const query = parseVideoSearch(tags, filter?.user);
     const k = [...query.keywords, ...query.tags].join(' ');
     void limit;
 
@@ -2010,12 +2200,20 @@ export class BooruApiService {
     await sess?.initSiteSessions?.();
     const siteCookie = sess?.getSiteCookieHeader?.(source.id) || '';
     const xhBase = (source.baseUrl || XHAMSTER_BASE).replace(/\/$/, '');
-    const candidates =
-      !k && sb === 'recommended'
-        ? (page <= 1
-            ? [`${xhBase}/recommended`, `${xhBase}/`]
-            : [`${xhBase}/recommended/${page}`, `${xhBase}/recommended?page=${page}`, `${xhBase}/${page}`])
-        : buildXhamsterSearchCandidates(source.baseUrl || XHAMSTER_BASE, page, k, sort, date);
+    let candidates: string[];
+    if (query.profile) {
+      const xhKind: 'channel' | 'creator' | 'pornstar' | 'user' =
+        query.profile.kind === 'channel' || query.profile.kind === 'creator' || query.profile.kind === 'pornstar'
+          ? query.profile.kind
+          : 'user';
+      candidates = buildXhamsterProfileCandidates(xhKind, query.profile.slug, page, sb);
+    } else if (!k && sb === 'recommended') {
+      candidates = page <= 1
+        ? [`${xhBase}/recommended`, `${xhBase}/`]
+        : [`${xhBase}/recommended/${page}`, `${xhBase}/recommended?page=${page}`, `${xhBase}/${page}`];
+    } else {
+      candidates = buildXhamsterSearchCandidates(source.baseUrl || XHAMSTER_BASE, page, k, sort, date);
+    }
     const headers: Record<string, string> = {
       'User-Agent': XHAMSTER_UA,
       Referer: `${XHAMSTER_BASE}/`,
@@ -2092,10 +2290,10 @@ export class BooruApiService {
     includeBlacklisted: boolean = false,
     filter?: SearchFilterConfig
   ): Promise<BooruPost[]> {
-    const query = parseVideoSearch(tags);
+    const query = parseVideoSearch(tags, filter?.user);
     const k = query.keywords.join(' ');
     const [firstTag] = query.tags;
-    const isDiscover = !k && !firstTag && !query.excludedTags.length;
+    const isDiscover = !query.profile && !k && !firstTag && !query.excludedTags.length;
     const matchesTags = (post: BooruPost) => {
       const general = post.tags.general.map((tag) => videoSearchText(tag).toLowerCase());
       const all = post.allTags.map((tag) => videoSearchText(tag).toLowerCase());
@@ -2131,13 +2329,32 @@ export class BooruApiService {
     const sess = getSiteSession();
     await sess?.initSiteSessions?.();
     const siteCookie = sess?.getSiteCookieHeader?.(source.id) || '';
-    const url = buildPornhubSearchUrl(page, k, ordering, period, firstTag);
     const htmlHeaders: Record<string, string> = {
       'User-Agent': PORNHUB_UA,
       Referer: `${PORNHUB_BASE}/`,
       'Accept-Language': 'en-US,en;q=0.9',
       Cookie: siteCookie ? `${siteCookie}; accessAgeDisclaimerPH=1; accessPH=1` : 'accessAgeDisclaimerPH=1; accessPH=1;',
     };
+
+    if (query.profile) {
+      const phKind: 'channel' | 'pornstar' | 'model' | 'user' =
+        query.profile.kind === 'channel' || query.profile.kind === 'pornstar' || query.profile.kind === 'model'
+          ? query.profile.kind
+          : 'user';
+      const profileUrls = buildPornhubProfileCandidates(phKind, query.profile.slug, page, filter?.sortBy);
+      for (const profileUrl of profileUrls) {
+        try {
+          const profRes = await this.fetchWithRetry(profileUrl, { headers: htmlHeaders }, 1, 12000);
+          if (!profRes.ok) continue;
+          const profHtml = await profRes.text();
+          const profPosts = parsePornhubHtmlListing(profHtml, source);
+          if (profPosts.length > 0) {
+            return await this.filterBlacklistedPosts(profPosts.filter(matchesTags), includeBlacklisted);
+          }
+        } catch {}
+      }
+      return [];
+    }
 
     // Site-native Recommended feed (pure HTTP fetch with captured session cookies — zero WebView)
     if (isDiscover && filter?.sortBy === 'recommended') {
@@ -2155,6 +2372,28 @@ export class BooruApiService {
             return await this.filterBlacklistedPosts(recPosts, includeBlacklisted);
           }
         } catch {}
+      }
+    }
+
+    // Native HTML keyword search first (when not tag:-only) so results match Pornhub web
+    let triedNativeHtmlSearch = false;
+    if (k) {
+      triedNativeHtmlSearch = true;
+      const nativeSearchUrl = buildPornhubSearchUrl(k, page, {
+        sortBy: filter?.sortBy,
+        timeRange: filter?.timeRange,
+      });
+      try {
+        const htmlRes = await this.fetchWithRetry(nativeSearchUrl, { headers: htmlHeaders }, 1, 12000);
+        if (htmlRes.ok) {
+          const html = await htmlRes.text();
+          const htmlPosts = parsePornhubHtmlListing(html, source).filter(matchesTags);
+          if (htmlPosts.length > 0) {
+            return await this.filterBlacklistedPosts(htmlPosts, includeBlacklisted);
+          }
+        }
+      } catch (htmlErr) {
+        console.warn('[BooruAPI] Pornhub native HTML search failed, fallback to Webmasters API:', htmlErr);
       }
     }
 
@@ -2178,6 +2417,18 @@ export class BooruApiService {
         console.warn('[BooruAPI] Pornhub homepage discover failed, fallback to API:', homeErr);
       }
     }
+
+    const apiParams = new URLSearchParams({
+      search: k,
+      page: String(Math.max(1, page)),
+      thumbsize: 'medium',
+      ordering,
+    });
+    if (firstTag) apiParams.set('tags[]', firstTag);
+    if (ordering === 'mostviewed' || ordering === 'rating') {
+      apiParams.set('period', period);
+    }
+    const url = `${PORNHUB_API_BASE}/search?${apiParams.toString()}`;
     const headers: Record<string, string> = {
       'User-Agent': PORNHUB_UA,
       Referer: `${PORNHUB_BASE}/`,
@@ -2228,43 +2479,48 @@ export class BooruApiService {
 
     try {
       const previewSearch = k || firstTag;
-      const htmlSearchUrl = previewSearch
-        ? `${PORNHUB_BASE}/video/search?search=${encodeURIComponent(previewSearch)}&page=${page}`
-        : `${PORNHUB_BASE}/video?o=mv&page=${page}`;
-      const htmlRes = await this.fetchWithRetry(htmlSearchUrl, {
-        headers: {
-          'User-Agent': PORNHUB_UA,
-          Referer: `${PORNHUB_BASE}/`,
-        },
-      }, 0, 6000);
-      if (htmlRes.ok) {
-        const html = await htmlRes.text();
-        const htmlPosts = parsePornhubHtmlListing(html, source);
-        if (htmlPosts.length > 0) {
-          const htmlMap = new Map<string, BooruPost>();
-          for (const hp of htmlPosts) {
-            htmlMap.set(hp.id.replace('ph_', ''), hp);
-          }
-          for (const v of rawVideos) {
-            const post = mapPornhubVideoToPost(v, source);
-            if (post) {
-              const hp = htmlMap.get(v.video_id);
-              if (hp) {
-                if (hp.previewVideoUrl) post.previewVideoUrl = hp.previewVideoUrl;
-                if ((!post.previewThumbs || post.previewThumbs.length <= 1) && hp.previewThumbs && hp.previewThumbs.length > 1) {
-                  post.previewThumbs = hp.previewThumbs;
-                  post.previewThumbUrl = hp.previewThumbUrl;
-                }
-              }
-              posts.push(post);
+      if (!triedNativeHtmlSearch || firstTag) {
+        const htmlSearchUrl = previewSearch
+          ? buildPornhubSearchUrl(previewSearch, page, {
+              sortBy: filter?.sortBy,
+              timeRange: filter?.timeRange,
+            })
+          : `${PORNHUB_BASE}/video?o=mv&page=${page}`;
+        const htmlRes = await this.fetchWithRetry(htmlSearchUrl, {
+          headers: {
+            'User-Agent': PORNHUB_UA,
+            Referer: `${PORNHUB_BASE}/`,
+          },
+        }, 0, 6000);
+        if (htmlRes.ok) {
+          const html = await htmlRes.text();
+          const htmlPosts = parsePornhubHtmlListing(html, source);
+          if (htmlPosts.length > 0) {
+            const htmlMap = new Map<string, BooruPost>();
+            for (const hp of htmlPosts) {
+              htmlMap.set(hp.id.replace('ph_', ''), hp);
             }
+            for (const v of rawVideos) {
+              const post = mapPornhubVideoToPost(v, source);
+              if (post) {
+                const hp = htmlMap.get(v.video_id);
+                if (hp) {
+                  if (hp.previewVideoUrl) post.previewVideoUrl = hp.previewVideoUrl;
+                  if ((!post.previewThumbs || post.previewThumbs.length <= 1) && hp.previewThumbs && hp.previewThumbs.length > 1) {
+                    post.previewThumbs = hp.previewThumbs;
+                    post.previewThumbUrl = hp.previewThumbUrl;
+                  }
+                }
+                posts.push(post);
+              }
+            }
+            if (posts.length === 0 && !firstTag && !query.excludedTags.length) {
+              posts.push(...htmlPosts);
+            }
+            const enriched = await this.filterBlacklistedPosts(posts.filter(matchesTags), includeBlacklisted);
+            if (isDiscover) this.storePhDiscoverCache(enriched, '', page);
+            return enriched;
           }
-          if (posts.length === 0 && !firstTag && !query.excludedTags.length) {
-            posts.push(...htmlPosts);
-          }
-          const enriched = await this.filterBlacklistedPosts(posts.filter(matchesTags), includeBlacklisted);
-          if (isDiscover) this.storePhDiscoverCache(enriched, '', page);
-          return enriched;
         }
       }
     } catch (htmlErr) {
@@ -2368,7 +2624,7 @@ export class BooruApiService {
         } else if (lower.startsWith('gender:')) {
           gender = token.substring(7).trim();
         } else if (lower.startsWith('tag:')) {
-          tagSlug = token.substring(4).trim();
+          tagSlug = token.substring(4).replace(/^"|"$/g, '').trim();
         } else if (lower.startsWith('creator:') || lower.startsWith('user:')) {
           creatorName = token.slice(token.indexOf(':') + 1).replace(/^"|"$/g, '').trim();
         } else {
@@ -2391,6 +2647,10 @@ export class BooruApiService {
       });
       if (dateAnchor) {
         queryParams.append('date', dateAnchor);
+      }
+      const lowerService = service?.toLowerCase();
+      if (lowerService === 'onlyfans' || lowerService === 'fansly') {
+        queryParams.append('service', lowerService);
       }
       url = `${source.baseUrl}/api/v1/posts/popular?${queryParams.toString()}`;
     } else {
@@ -2555,7 +2815,14 @@ export class BooruApiService {
       const base = (source.baseUrl || (source.type === 'xvideos' ? XVIDEOS_BASE : XHAMSTER_BASE)).replace(/\/$/, '');
       let suggestions: BooruTagSuggestion[];
       if (source.type === 'pornhub') {
-        const url = buildPornhubSearchUrl(1, query, query ? 'featured' : 'mostviewed', query ? undefined : 'weekly');
+        const apiParams = new URLSearchParams({
+          page: '1',
+          thumbsize: 'medium',
+          ordering: query ? 'featured' : 'mostviewed',
+        });
+        if (query) apiParams.set('search', query);
+        else apiParams.set('period', 'weekly');
+        const url = `${PORNHUB_API_BASE}/search?${apiParams.toString()}`;
         const res = await this.fetchWithRetry(url, { headers: { 'User-Agent': PORNHUB_UA, Accept: 'application/json' } }, 0, 5000);
         if (!res.ok) return [];
         const { videos } = await res.json();
@@ -2742,25 +3009,47 @@ export class BooruApiService {
       } else if (source.type === 'nhentai') {
         return await searchNHentaiTags(query, limit, type);
       } else if (source.type === 'gelbooru' || source.type === 'realbooru') {
-        const url = `${source.baseUrl}/autocomplete.php?q=${encodeURIComponent(query.trim())}`;
-        const response = await fetchBooru(url, {
-          headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
-        });
-        if (!response.ok) return [];
-        const data = await response.json();
-        if (!Array.isArray(data)) return [];
+        const trimmedQ = encodeURIComponent(query.trim());
+        const fetchAutocomplete = async (url: string): Promise<any[]> => {
+          const response = await fetchBooru(url, {
+            headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
+          });
+          if (!response.ok) return [];
+          const parsed = await response.json();
+          return Array.isArray(parsed) ? parsed : [];
+        };
+
+        let data: any[] = [];
+        if (source.id === 'rule34') {
+          try {
+            data = await fetchAutocomplete(`https://ac.rule34.xxx/autocomplete.php?q=${trimmedQ}`);
+          } catch {
+            data = [];
+          }
+          if (data.length === 0) {
+            try {
+              data = await fetchAutocomplete(`https://api.rule34.xxx/autocomplete.php?q=${trimmedQ}`);
+            } catch {
+              data = [];
+            }
+          }
+        } else {
+          data = await fetchAutocomplete(`${source.baseUrl}/autocomplete.php?q=${trimmedQ}`);
+        }
 
         return data
           .slice(0, limit)
           .map((t: any) => {
+            const label = typeof t.label === 'string' ? decodeHtmlEntities(t.label) : '';
+            const value = typeof t.value === 'string' ? decodeHtmlEntities(t.value) : '';
             let count = 0;
-            if (typeof t.label === 'string') {
-              const match = t.label.match(/\((\d+)\)/);
+            if (label) {
+              const match = label.match(/\((\d+)\)/);
               if (match) count = parseInt(match[1], 10);
             }
             return {
-              name: typeof t.value === 'string' ? t.value : typeof t.label === 'string' ? t.label : '',
-              category: 'general' as TagCategory,
+              name: value || label,
+              category: source.id === 'rule34' ? mapRule34TagCategory(t.type) : ('general' as TagCategory),
               postCount: count,
             };
           })
@@ -2797,11 +3086,15 @@ export class BooruApiService {
             .filter((tag) => tag && [tag.slug, tag.label].some((value) =>
               typeof value === 'string' && value.toLowerCase().includes(lowerQ)
             ))
-            .map((tag): BooruTagSuggestion => ({
-              name: typeof tag.slug === 'string' && tag.slug ? tag.slug : tag.label,
-              category: 'general',
-              postCount: Number(tag.posts) || 0,
-            }));
+            .map((tag): BooruTagSuggestion => {
+              const slug = typeof tag.slug === 'string' && tag.slug ? tag.slug : String(tag.label ?? '');
+              return {
+                name: slug,
+                query: slug ? `tag:${quoteSearchTag(slug)}` : undefined,
+                category: 'general',
+                postCount: Number(tag.posts) || 0,
+              };
+            });
           const exactTag = matchedTags.find((tag) => tag.name.toLowerCase() === lowerQ);
           if (exactTag) suggestions.unshift(exactTag);
           suggestions.push(...matchedTags.filter((tag) => tag !== exactTag));
@@ -2838,7 +3131,7 @@ export class BooruApiService {
         return data
           .map((t: any) => ({
             name: typeof t.name === 'string' ? t.name : '',
-            category: 'general' as TagCategory,
+            category: mapMoebooruCategory(t.type),
             postCount: Number(t.count) || 0,
           }))
           .filter((s) => s.name);

@@ -38,6 +38,27 @@ export function xhamsterDateForTimeRange(timeRange: string | undefined): XHamste
   return undefined;
 }
 
+export function buildXhamsterProfileCandidates(
+  kind: 'channel' | 'creator' | 'pornstar' | 'user',
+  slug: string,
+  page: number,
+  sortBy?: string
+): string[] {
+  const cleanSlug = encodeURIComponent(slug.trim());
+  const pageNum = Math.max(1, Math.floor(page || 1));
+  const sortSeg = sortBy === 'id' ? '/newest' : sortBy === 'rating' ? '/best' : '';
+  const pageSeg = pageNum > 1 ? `/${pageNum}` : '';
+  const segments =
+    kind === 'channel'
+      ? ['channels']
+      : kind === 'creator'
+      ? ['creators']
+      : kind === 'pornstar'
+      ? ['pornstars']
+      : ['creators', 'pornstars', 'channels'];
+  return segments.map((seg) => `${XHAMSTER_BASE}/${seg}/${cleanSlug}${sortSeg}${pageSeg}`);
+}
+
 export function buildXhamsterSearchUrl(
   baseUrl: string,
   page: number,
@@ -339,6 +360,31 @@ export function parseXhamsterListing(html: string, source: BooruSource): BooruPo
     const upM = c.match(/class="[^"]*video-uploader__name[^"]*"[^>]*>([\s\S]*?)<\/a>/i);
     const uploader = upM ? decodeEntities(upM[1].replace(/<!--[\s\S]*?-->/g, '').trim()) : '';
     const artist = uploader ? [uploader] : [];
+    let tagQueries: Record<string, string> | undefined;
+    if (uploader) {
+      const upTagM =
+        c.match(/<a\b[^>]*class="[^"]*video-uploader__name[^"]*"[^>]*>/i) ||
+        c.match(/<a\b[^>]*data-role="video-uploader-link"[^>]*>/i);
+      const upHrefM =
+        upTagM?.[0].match(/\bhref="([^"]+)"/i) ||
+        c.match(/\bhref="((?:https?:\/\/[^/"]+)?\/(?:channels|creators|pornstars)\/[^/?#"]+)"/i);
+      const slugM = upHrefM?.[1].match(/\/(channels|creators|pornstars)\/([^/?#"']+)/i);
+      if (slugM) {
+        const prefix =
+          slugM[1].toLowerCase() === 'channels'
+            ? 'channel'
+            : slugM[1].toLowerCase() === 'creators'
+            ? 'creator'
+            : 'pornstar';
+        let slug = slugM[2];
+        try {
+          slug = decodeURIComponent(slug);
+        } catch {}
+        if (slug) {
+          tagQueries = { [`artist:${uploader}`]: `${prefix}:${slug}` };
+        }
+      }
+    }
 
     // View count (video-thumb-views)
     const viewsM = c.match(/class="[^"]*video-thumb-views[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
@@ -373,6 +419,7 @@ export function parseXhamsterListing(html: string, source: BooruSource): BooruPo
         meta: ['video'],
       },
       allTags: [...artist, ...(duration ? [`duration:${duration}`] : []), 'video'],
+      ...(tagQueries ? { tagQueries } : {}),
       sourceLink: href,
       fileExt: 'mp4',
       createdAt: new Date().toISOString(),

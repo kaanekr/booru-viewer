@@ -191,7 +191,9 @@ export function buildNHentaiApiCandidates(
 
   if (!q) {
     if (sort === 'popular-today') {
-      return p <= 1 ? [`${NHENTAI_API_BASE}/galleries/popular`] : [];
+      return p <= 1
+        ? [`${NHENTAI_API_BASE}/galleries/popular`]
+        : [`${NHENTAI_API_BASE}/search?query=*&sort=popular-today&page=${p}`];
     }
     if (sort !== 'date') {
       // Keywordless popular stream: query=* pages the whole archive by popularity (25/page)
@@ -649,19 +651,27 @@ export async function searchNHentaiApiTags(
       return Array.isArray(data?.result) ? data.result.map(readNHentaiTag).filter(Boolean).slice(0, limit) : [];
     }
     const url = `${NHENTAI_API_BASE}/tags/search`;
+    const apiType = type === 'artist' ? undefined : type && NHENTAI_TAG_TYPES.has(type) ? type : undefined;
     const res = await proxyService.fetchWithFallback(
       url,
       {
         method: 'POST',
         headers: nhentaiApiHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ query: q, limit: size, type: type && NHENTAI_TAG_TYPES.has(type) ? type : undefined }),
+        body: JSON.stringify({ query: q, limit: size, type: apiType }),
       },
       5000
     );
     if (!res.ok) return [];
     const data = await res.json();
     if (!Array.isArray(data)) return [];
-    return data.map(readNHentaiTag).filter((tag): tag is BooruTagSuggestion => tag !== null).slice(0, limit);
+    const filtered =
+      type === 'artist'
+        ? data.filter((item: any) => {
+            const itemType = String(item?.type || '').toLowerCase();
+            return itemType === 'artist' || itemType === 'group';
+          })
+        : data;
+    return filtered.map(readNHentaiTag).filter((tag): tag is BooruTagSuggestion => tag !== null).slice(0, limit);
   } catch {
     return [];
   }

@@ -15,7 +15,7 @@ export function getTagCompletion(query: string, allowComma = false) {
   if (!last || (!quoted && separator.test(query))) return null;
 
   const term = last.replace(/^-+/, '');
-  const prefix = term.match(/^(tag|genre|artist|character|parody|group|language|category|creator):/i)?.[1];
+  const prefix = term.match(/^(tag|genre|artist|character|parody|group|language|category|creator|channel|pornstar|model|user|profile|niche):/i)?.[1];
   return {
     previous: tokens.slice(0, -1),
     text: term.slice(prefix ? prefix.length + 1 : 0).replace(/^"|"$/g, '').trim(),
@@ -34,6 +34,10 @@ export function sourceTagQuery(type: BooruType | undefined, name: string, catego
   if (type === 'nhentai') return nhentaiTagQuery(name, category);
   if (type === 'hentaihaven') return hentaiHavenTagQuery(name, category);
   if (type === 'redgifs' && category === 'artist') return `user:${name}`;
+  if (type === 'cumst' && category === 'artist') return `creator:${quoteSearchTag(name)}`;
+  if ((type === 'xvideos' || type === 'xhamster' || type === 'pornhub' || type === 'sexcom') && category === 'artist') {
+    return `channel:${quoteSearchTag(name.replace(/_/g, ' '))}`;
+  }
   if ((type === 'pornhub' || type === 'xvideos') && category === 'general') {
     return `tag:${quoteSearchTag(name.replace(/_/g, ' '))}`;
   }
