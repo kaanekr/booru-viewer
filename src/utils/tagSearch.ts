@@ -38,6 +38,9 @@ export function sourceTagQuery(type: BooruType | undefined, name: string, catego
   if ((type === 'xvideos' || type === 'xhamster' || type === 'pornhub' || type === 'sexcom') && category === 'artist') {
     return `channel:${quoteSearchTag(name.replace(/_/g, ' '))}`;
   }
+  if ((type === 'pornhub' || type === 'xvideos' || type === 'xhamster') && category === 'character') {
+    return `pornstar:${quoteSearchTag(name.replace(/_/g, ' '))}`;
+  }
   if ((type === 'pornhub' || type === 'xvideos') && category === 'general') {
     return `tag:${quoteSearchTag(name.replace(/_/g, ' '))}`;
   }

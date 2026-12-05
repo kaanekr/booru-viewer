@@ -11,9 +11,9 @@ function getOptionalSiteCookie(sourceId: string): string {
     return '';
   }
 }
-import { parseXVideosFiles, parseXVideosTags, XVIDEOS_BASE, XVIDEOS_UA } from '../services/xvideos';
+import { parseXVideosDetailMetadata, parseXVideosFiles, XVIDEOS_BASE, XVIDEOS_UA } from '../services/xvideos';
 import { parseXhamsterDetail, XHAMSTER_BASE, XHAMSTER_UA, type XHamsterFiles } from '../services/xhamster';
-import { parsePornhubDetail, parsePornhubVideoTags, PORNHUB_API_BASE, PORNHUB_BASE, PORNHUB_UA } from '../services/pornhub';
+import { parsePornhubDetail, parsePornhubDetailMetadata, parsePornhubVideoTags, PORNHUB_API_BASE, PORNHUB_BASE, PORNHUB_UA } from '../services/pornhub';
 import type { BooruPost, BooruTagGroups } from '../types/booru';
 import { getPostKey } from './postIdentity';
 import { urlEndsWith } from './guards';
@@ -524,7 +524,16 @@ export async function resolveXVideosVideoUrls(
     sourceLink?: string;
   },
   signal?: AbortSignal
-): Promise<{ high: string; low: string; hls: string; tags: string[] } | null> {
+): Promise<{
+  high: string;
+  low: string;
+  hls: string;
+  tags: string[];
+  artist?: string[];
+  character?: string[];
+  general?: string[];
+  tagQueries?: Record<string, string>;
+} | null> {
   if (!post.sourceLink || !/^https?:\/\//i.test(post.sourceLink)) return null;
   if (signal?.aborted) return null;
 
@@ -547,9 +556,20 @@ export async function resolveXVideosVideoUrls(
     if (!response.ok) return null;
     const html = await response.text();
     const files = parseXVideosFiles(html);
-    const tags = parseXVideosTags(html);
-    if (!files.high && !files.low && !files.hls && !tags.length) return null;
-    return { ...files, tags };
+    const detail = parseXVideosDetailMetadata(html);
+    const hasMeta =
+      detail.artist.length > 0 ||
+      detail.character.length > 0 ||
+      detail.general.length > 0;
+    if (!files.high && !files.low && !files.hls && !hasMeta) return null;
+    return {
+      ...files,
+      tags: detail.general,
+      artist: detail.artist,
+      character: detail.character,
+      general: detail.general,
+      tagQueries: detail.tagQueries,
+    };
   } catch {
     return null;
   } finally {
@@ -615,8 +635,82 @@ export async function resolveXHamsterVideoUrls(
   }
 }
 
+function buildPornhubDetailTagGroups(
+  html: string
+): (BooruTagGroups & { tagQueries: Record<string, string> }) | null {
+  const meta = parsePornhubDetailMetadata(html);
+  const artist: string[] = [];
+  const character: string[] = [];
+  const general: string[] = [];
+  const tagQueries: Record<string, string> = {};
+  const seenArtist = new Set<string>();
+  const seenChar = new Set<string>();
+  const seenGeneral = new Set<string>();
+
+  for (const ch of meta.channels) {
+    const key = ch.name.toLowerCase();
+    if (!ch.name || seenArtist.has(key)) continue;
+    seenArtist.add(key);
+    artist.push(ch.name);
+    tagQueries[`artist:${ch.name}`] = `${ch.kind}:${ch.slug}`;
+  }
+  for (const ps of meta.pornstars) {
+    const key = ps.name.toLowerCase();
+    if (!ps.name || seenChar.has(key)) continue;
+    seenChar.add(key);
+    character.push(ps.name);
+    tagQueries[`character:${ps.name}`] = `${ps.kind}:${ps.slug}`;
+  }
+
+  const excluded = new Set([...seenArtist, ...seenChar]);
+  for (const raw of [...meta.tags, ...meta.categories]) {
+    const key = raw.toLowerCase();
+    if (!raw || excluded.has(key) || seenGeneral.has(key)) continue;
+    seenGeneral.add(key);
+    general.push(raw);
+  }
+
+  if (!artist.length && !character.length && !general.length) return null;
+  return {
+    artist,
+    character,
+    copyright: [],
+    general,
+    meta: ['video'],
+    tagQueries,
+  };
+}
+
 /** Fills in tags for homepage cards when the Info panel is opened. */
-export async function resolvePornhubTags(post: BooruPost, signal: AbortSignal): Promise<BooruTagGroups | null> {
+export async function resolvePornhubTags(
+  post: BooruPost,
+  signal: AbortSignal
+): Promise<(BooruTagGroups & { tagQueries?: Record<string, string> }) | null> {
+  if (signal.aborted) return null;
+
+  if (post.sourceLink && /^https?:\/\//i.test(post.sourceLink)) {
+    try {
+      const phCookie = getOptionalSiteCookie('pornhub');
+      const htmlRes = await proxyService.fetchWithFallback(post.sourceLink, {
+        headers: {
+          'User-Agent': PORNHUB_UA,
+          Referer: `${PORNHUB_BASE}/`,
+          'Accept-Language': 'en-US,en;q=0.9',
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          Cookie: phCookie ? `${phCookie}; accessAgeDisclaimerPH=1; accessPH=1` : 'accessAgeDisclaimerPH=1; accessPH=1;',
+        },
+        signal,
+      }, 6000);
+      if (htmlRes.ok) {
+        const html = await htmlRes.text();
+        const detail = buildPornhubDetailTagGroups(html);
+        if (detail) return detail;
+      }
+    } catch {
+      if (signal.aborted) return null;
+    }
+  }
+
   const key = post.sourceLink?.match(/[?&]viewkey=([a-z0-9]+)/i)?.[1] ?? post.id.match(/^ph_([a-z0-9]+)$/i)?.[1];
   if (!key || signal.aborted) return null;
   try {
@@ -627,7 +721,7 @@ export async function resolvePornhubTags(post: BooruPost, signal: AbortSignal): 
     const { video } = await response.json();
     if (!video) return null;
     const tags = parsePornhubVideoTags(video);
-    return tags.general.length || tags.copyright.length || tags.artist.length ? tags : null;
+    return tags.general.length || tags.copyright.length || tags.character.length || tags.artist.length ? tags : null;
   } catch {
     return null;
   }
@@ -645,7 +739,14 @@ export async function resolvePornhubVideoUrls(
     sourceLink?: string;
   },
   signal?: AbortSignal
-): Promise<{ high: string; low: string; hls: string } | null> {
+): Promise<{
+  high: string;
+  low: string;
+  hls: string;
+  tags?: BooruTagGroups;
+  allTags?: string[];
+  tagQueries?: Record<string, string>;
+} | null> {
   if (!post.sourceLink || !/^https?:\/\//i.test(post.sourceLink)) return null;
   if (signal?.aborted) return null;
 
@@ -683,6 +784,16 @@ export async function resolvePornhubVideoUrls(
       const html = await response.text();
       const files = parsePornhubDetail(html);
       if (files.high || files.low || files.hls) {
+        const detail = buildPornhubDetailTagGroups(html);
+        if (detail) {
+          const { tagQueries, ...tags } = detail;
+          return {
+            ...files,
+            tags,
+            allTags: Array.from(new Set([...tags.artist, ...tags.character, ...tags.general, ...tags.meta])),
+            tagQueries,
+          };
+        }
         return files;
       }
     }

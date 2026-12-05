@@ -359,7 +359,8 @@ export function parseXhamsterListing(html: string, source: BooruSource): BooruPo
     // Uploader (video-uploader__name / video-uploader-link)
     const upM = c.match(/class="[^"]*video-uploader__name[^"]*"[^>]*>([\s\S]*?)<\/a>/i);
     const uploader = upM ? decodeEntities(upM[1].replace(/<!--[\s\S]*?-->/g, '').trim()) : '';
-    const artist = uploader ? [uploader] : [];
+    let artist: string[] = [];
+    let character: string[] = [];
     let tagQueries: Record<string, string> | undefined;
     if (uploader) {
       const upTagM =
@@ -380,9 +381,15 @@ export function parseXhamsterListing(html: string, source: BooruSource): BooruPo
         try {
           slug = decodeURIComponent(slug);
         } catch {}
-        if (slug) {
-          tagQueries = { [`artist:${uploader}`]: `${prefix}:${slug}` };
+        if (prefix === 'pornstar') {
+          character = [uploader];
+          if (slug) tagQueries = { [`character:${uploader}`]: `pornstar:${slug}` };
+        } else {
+          artist = [uploader];
+          if (slug) tagQueries = { [`artist:${uploader}`]: `${prefix}:${slug}` };
         }
+      } else {
+        artist = [uploader];
       }
     }
 
@@ -413,12 +420,12 @@ export function parseXhamsterListing(html: string, source: BooruSource): BooruPo
       favCount: score,
       tags: {
         artist,
-        character: [],
+        character,
         copyright: [],
         general: duration ? [`duration:${duration}`] : [],
         meta: ['video'],
       },
-      allTags: [...artist, ...(duration ? [`duration:${duration}`] : []), 'video'],
+      allTags: [...artist, ...character, ...(duration ? [`duration:${duration}`] : []), 'video'],
       ...(tagQueries ? { tagQueries } : {}),
       sourceLink: href,
       fileExt: 'mp4',
@@ -435,6 +442,7 @@ export interface XHamsterFiles {
   hls: string;
   title?: string;
   tagGroups?: BooruTagGroups;
+  tagQueries?: Record<string, string>;
   uploader?: string;
 }
 
@@ -451,6 +459,7 @@ export function parseXhamsterDetail(html: string): XHamsterFiles {
   let title = '';
   let uploader = '';
   const tags: BooruTagGroups = { artist: [], character: [], copyright: [], general: [], meta: [] };
+  const tagQueries: Record<string, string> = {};
 
   // 1. window.initials JSON extraction
   try {
@@ -465,21 +474,65 @@ export function parseXhamsterDetail(html: string): XHamsterFiles {
       }
 
       const tagList = data.videoTagsComponent?.tags ?? data.videoTagsComponent?.models;
+      const rawGeneral: string[] = [];
+      const addUnique = (arr: string[], val: string) => {
+        if (!arr.some((x) => x.toLowerCase() === val.toLowerCase())) arr.push(val);
+      };
+      const resolveProfile = (item: any): { prefix: 'channel' | 'creator' | 'pornstar'; slug: string } | null => {
+        const urlStr = typeof item?.url === 'string' ? item.url : '';
+        const urlM = urlStr.match(/\/(channels|creators|pornstars)\/([^/?#"']+)/i);
+        if (urlM) {
+          const seg = urlM[1].toLowerCase();
+          const prefix = seg === 'channels' ? 'channel' : seg === 'creators' ? 'creator' : 'pornstar';
+          let slug = urlM[2];
+          try {
+            slug = decodeURIComponent(slug);
+          } catch {}
+          if (slug.trim()) return { prefix, slug: slug.trim() };
+        }
+        const rawSlug = typeof item?.slug === 'string' ? item.slug.trim() : '';
+        if (!rawSlug) return null;
+        if (item.isPornstar) return { prefix: 'pornstar', slug: rawSlug };
+        if (item.isCreator) return { prefix: 'creator', slug: rawSlug };
+        if (item.isChannel) return { prefix: 'channel', slug: rawSlug };
+        return null;
+      };
+
       if (Array.isArray(tagList)) {
         for (const item of tagList) {
           if (typeof item?.name !== 'string' || !item.name.trim()) continue;
           const name = decodeEntities(item.name).trim();
+          const profile = resolveProfile(item);
           if (item.isUploader && !uploader) uploader = name;
-          if (item.isUploader || item.isPornstar || item.isCreator || item.isChannel || item.isUser) tags.artist.push(name);
-          else if (item.isCategory) tags.copyright.push(name);
-          else tags.general.push(name);
+          if (item.isPornstar || profile?.prefix === 'pornstar') {
+            addUnique(tags.character, name);
+            if (profile) tagQueries[`character:${name}`] = `pornstar:${profile.slug}`;
+          } else if (item.isUploader || item.isCreator || item.isChannel || item.isUser) {
+            addUnique(tags.artist, name);
+            if (profile) tagQueries[`artist:${name}`] = `${profile.prefix}:${profile.slug}`;
+          } else if (item.isCategory) {
+            addUnique(tags.copyright, name);
+          } else {
+            addUnique(rawGeneral, name);
+          }
         }
       }
 
       if (!uploader && typeof data.videoEntity?.author === 'string') {
         uploader = data.videoEntity.author.trim();
       }
-      if (uploader && !tags.artist.includes(uploader)) tags.artist.push(uploader);
+      if (
+        uploader &&
+        !tags.artist.some((x) => x.toLowerCase() === uploader.toLowerCase()) &&
+        !tags.character.some((x) => x.toLowerCase() === uploader.toLowerCase())
+      ) {
+        tags.artist.push(uploader);
+      }
+      const excluded = new Set([
+        ...tags.artist.map((x) => x.toLowerCase()),
+        ...tags.character.map((x) => x.toLowerCase()),
+      ]);
+      tags.general = rawGeneral.filter((g) => !excluded.has(g.toLowerCase()));
 
       const sources = data.xplayerSettings?.sources;
       if (sources) {
@@ -556,7 +609,11 @@ export function parseXhamsterDetail(html: string): XHamsterFiles {
     low,
     hls,
     title: title || undefined,
-    tagGroups: tags.artist.length || tags.copyright.length || tags.general.length ? tags : undefined,
+    tagGroups:
+      tags.artist.length || tags.character.length || tags.copyright.length || tags.general.length
+        ? tags
+        : undefined,
+    tagQueries: Object.keys(tagQueries).length ? tagQueries : undefined,
     uploader: uploader || undefined,
   };
 }

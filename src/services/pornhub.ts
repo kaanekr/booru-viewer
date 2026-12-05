@@ -129,15 +129,62 @@ function normalizeTag(s: string): string {
   return s.trim().toLowerCase().replace(/\s+/g, '_');
 }
 
+function slugifyPornhubName(s: string): string {
+  return s
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function decodeUriComponentSafe(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+function stripDuplicatedPeopleTags(tags: string[], names: Iterable<string>): string[] {
+  const blocked = new Set<string>();
+  for (const name of names) {
+    const trimmed = name.trim().toLowerCase();
+    if (!trimmed) continue;
+    blocked.add(trimmed);
+    blocked.add(normalizeTag(trimmed));
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const t of tags) {
+    const lower = t.trim().toLowerCase();
+    if (!lower || blocked.has(lower) || blocked.has(normalizeTag(lower)) || seen.has(t)) continue;
+    seen.add(t);
+    out.push(t);
+  }
+  return out;
+}
+
 export function parsePornhubVideoTags(video: PornhubVideo): BooruTagGroups {
+  const character = Array.isArray(video.pornstars)
+    ? Array.from(
+        new Set(video.pornstars.map((p) => normalizeTag(String(p?.pornstar_name || ''))).filter(Boolean))
+      )
+    : [];
+  const copyright = Array.isArray(video.categories)
+    ? Array.from(
+        new Set(video.categories.map((c) => normalizeTag(String(c?.category || ''))).filter(Boolean))
+      )
+    : [];
+  const rawGeneral = Array.isArray(video.tags)
+    ? video.tags.map((t) => normalizeTag(String(t?.tag_name || ''))).filter(Boolean)
+    : [];
+  const general = stripDuplicatedPeopleTags(rawGeneral, character);
+
   return {
-    artist: Array.isArray(video.pornstars)
-      ? video.pornstars.map((p) => normalizeTag(String(p?.pornstar_name || ''))).filter(Boolean) : [],
-    character: [],
-    copyright: Array.isArray(video.categories)
-      ? video.categories.map((c) => normalizeTag(String(c?.category || ''))).filter(Boolean) : [],
-    general: Array.isArray(video.tags)
-      ? video.tags.map((t) => normalizeTag(String(t?.tag_name || ''))).filter(Boolean) : [],
+    artist: [],
+    character,
+    copyright,
+    general,
     meta: ['video', `duration:${parseDurationToSeconds(video.duration)}s`],
   };
 }
@@ -242,6 +289,11 @@ export function mapPornhubVideoToPost(v: PornhubVideo, source: BooruSource): Boo
   }
 
   const tags = parsePornhubVideoTags(v);
+  const tagQueries: Record<string, string> = {};
+  for (const tagName of tags.character) {
+    const slug = slugifyPornhubName(tagName);
+    if (slug) tagQueries[`character:${tagName}`] = `pornstar:${slug}`;
+  }
 
   const rating = typeof v.rating === 'number' ? v.rating : 0;
   const views = typeof v.views === 'number' ? v.views : 0;
@@ -294,7 +346,8 @@ export function mapPornhubVideoToPost(v: PornhubVideo, source: BooruSource): Boo
     score: Math.round(rating * 100),
     favCount: typeof v.ratings === 'number' ? v.ratings : views,
     tags,
-    allTags: [...tags.artist, ...tags.copyright, ...tags.general],
+    allTags: [...tags.artist, ...tags.character, ...tags.copyright, ...tags.general],
+    ...(Object.keys(tagQueries).length > 0 ? { tagQueries } : {}),
     sourceLink: (v.url || '').trim() || `${PORNHUB_BASE}/view_video.php?viewkey=${v.video_id}`,
     fileExt: 'mp4',
     createdAt,
@@ -362,6 +415,132 @@ export function parsePornhubDetail(html: string): PornhubFiles {
   return out;
 }
 
+export interface PornhubDetailChannel {
+  name: string;
+  slug: string;
+  kind: 'channel' | 'user';
+}
+
+export interface PornhubDetailPornstar {
+  name: string;
+  slug: string;
+  kind: 'pornstar' | 'model';
+}
+
+export interface PornhubDetailMetadata {
+  channels: PornhubDetailChannel[];
+  pornstars: PornhubDetailPornstar[];
+  tags: string[];
+  categories: string[];
+}
+
+const PROFILE_LINK_RE =
+  /<a\b[^>]*\bhref=["'](?:https?:\/\/[^/'"]+)?\/(channels|users|pornstar|model)\/([^/?#"']+)[^"']*["'][^>]*>([\s\S]*?)<\/a>/gi;
+
+function extractProfileLinks(
+  fragment: string,
+  onMatch: (seg: 'channels' | 'users' | 'pornstar' | 'model', slug: string, name: string) => void
+): void {
+  if (!fragment) return;
+  PROFILE_LINK_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = PROFILE_LINK_RE.exec(fragment)) !== null) {
+    const seg = m[1].toLowerCase() as 'channels' | 'users' | 'pornstar' | 'model';
+    const slug = decodeUriComponentSafe(m[2]).trim();
+    const name = decodeHtmlEntities(m[3].replace(/<[^>]*>/g, '')).trim();
+    if (!name || !slug) continue;
+    onMatch(seg, slug, name);
+  }
+}
+
+/**
+ * Extracts channel/user uploader, pornstars/models, tags, and categories from
+ * a Pornhub video detail page HTML (supports both desktop and mobile layouts).
+ */
+export function parsePornhubDetailMetadata(html: string): PornhubDetailMetadata {
+  const channels: PornhubDetailChannel[] = [];
+  const pornstars: PornhubDetailPornstar[] = [];
+  if (!html) return { channels, pornstars, tags: [], categories: [] };
+
+  const seenChannels = new Set<string>();
+  const seenPornstars = new Set<string>();
+
+  const pushProfile = (seg: 'channels' | 'users' | 'pornstar' | 'model', slug: string, name: string) => {
+    if (seg === 'channels' || seg === 'users') {
+      const kind: 'channel' | 'user' = seg === 'channels' ? 'channel' : 'user';
+      const key = `${kind}:${slug.toLowerCase()}`;
+      if (!seenChannels.has(key)) {
+        seenChannels.add(key);
+        channels.push({ name, slug, kind });
+      }
+      return;
+    }
+    const kind: 'pornstar' | 'model' = seg;
+    const key = `${kind}:${slug.toLowerCase()}`;
+    if (!seenPornstars.has(key)) {
+      seenPornstars.add(key);
+      pornstars.push({ name, slug, kind });
+    }
+  };
+
+  // 1. Uploader / channel (desktop: userInfoBlock -> usernameWrap; mobile: userInfoContainer -> usernameWrapper)
+  const desktopBlockM = html.match(
+    /<div[^>]*class="[^"]*\buserInfoBlock\b[^"]*"[^>]*>[\s\S]{0,2500}?(?=<div[^>]*class="[^"]*\bvideo-info-row\b|<div[^>]*class="[^"]*\buserActions\b)/i
+  );
+  const mobileWrapM = html.match(
+    /<div[^>]*class="[^"]*\buserInfoContainer\b[^"]*"[^>]*>[\s\S]{0,600}?(<span[^>]*class="[^"]*\busernameWrapper\b[^"]*"[^>]*>[\s\S]*?<\/span>)/i
+  );
+
+  if (desktopBlockM) {
+    const block = desktopBlockM[0];
+    const wrapM = block.match(/<div[^>]*class="[^"]*\busernameWrap\b[^"]*"[^>]*>[\s\S]*?<\/div>/i);
+    extractProfileLinks(wrapM ? wrapM[0] : block, pushProfile);
+  } else if (mobileWrapM) {
+    extractProfileLinks(mobileWrapM[1], pushProfile);
+  }
+
+  // 2. Pornstars / models (.pornstarsWrapper on both desktop and mobile)
+  const pornstarsBlockM = html.match(
+    /<div[^>]*class="[^"]*\bpornstarsWrapper\b[^"]*"[^>]*>[\s\S]{0,6000}?(?=<div[^>]*class="[^"]*\b(?:video-info-row|mostPopularComment|categoriesWrapper|tagsWrapper)\b|<\/section>)/i
+  );
+  if (pornstarsBlockM) {
+    extractProfileLinks(pornstarsBlockM[0], pushProfile);
+  }
+
+  // 3. Tags (desktop: .tagsWrapper; mobile/fallback: data-label="tag")
+  const tagsBlockM = html.match(/<div[^>]*class="[^"]*\btagsWrapper\b[^"]*"[^>]*>[\s\S]*?<\/div>/i);
+  const tagSource = tagsBlockM ? tagsBlockM[0] : html;
+  const rawTags: string[] = [];
+  const tagRe = /<a\b[^>]*\bdata-label=["']tag["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let tm: RegExpExecArray | null;
+  while ((tm = tagRe.exec(tagSource)) !== null) {
+    const val = normalizeTag(decodeHtmlEntities(tm[1].replace(/<[^>]*>/g, '')));
+    if (val) rawTags.push(val);
+  }
+
+  // 4. Categories (desktop: .categoriesWrapper; mobile/fallback: data-label="category")
+  const catBlockM = html.match(/<div[^>]*class="[^"]*\bcategoriesWrapper\b[^"]*"[^>]*>[\s\S]*?<\/div>/i);
+  const catSource = catBlockM ? catBlockM[0] : html;
+  const categories: string[] = [];
+  const seenCats = new Set<string>();
+  const catRe = /<a\b[^>]*\bdata-label=["']category["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let cm: RegExpExecArray | null;
+  while ((cm = catRe.exec(catSource)) !== null) {
+    const val = normalizeTag(decodeHtmlEntities(cm[1].replace(/<[^>]*>/g, '')));
+    if (val && !seenCats.has(val)) {
+      seenCats.add(val);
+      categories.push(val);
+    }
+  }
+
+  const tags = stripDuplicatedPeopleTags(rawTags, [
+    ...channels.map((c) => c.name),
+    ...pornstars.map((p) => p.name),
+  ]);
+
+  return { channels, pornstars, tags, categories };
+}
+
 /**
  * Parses video cards from a Pornhub HTML search or browse page.
  * Each card yields a hover preview video (the anchor's `data-webm` flipbook mp4,
@@ -380,7 +559,9 @@ export function parsePornhubHtmlListing(html: string, source: BooruSource): Boor
   const seen = new Set<string>();
 
   for (let i = 1; i < chunks.length; i++) {
-    const c = chunks[i];
+    const rawChunk = chunks[i];
+    const endLi = rawChunk.indexOf('</li>');
+    const c = endLi !== -1 ? rawChunk.slice(0, endLi) : rawChunk.slice(0, 8000);
     const quoteEnd = c.search(/["']/);
     if (quoteEnd === -1) continue;
     const vkey = c.slice(0, quoteEnd).trim();
@@ -449,26 +630,33 @@ export function parsePornhubHtmlListing(html: string, source: BooruSource): Boor
     if (durM) generalTags.push(`duration:${durM[1].trim()}`);
     if (viewsM) generalTags.push(`views:${viewsM[1].trim()}`);
 
-    const uploaderM = c.match(
-      /<a\b[^>]*\bhref=["'](?:https?:\/\/[^/'"]+)?\/(channels|pornstar|model)\/([^/?#"']+)[^"']*["'][^>]*>([\s\S]*?)<\/a>/i
-    );
-    let artist: string[] = [];
-    let tagQueries: Record<string, string> | undefined;
-    if (uploaderM) {
-      const uploaderName = decodeHtmlEntities(uploaderM[3].replace(/<[^>]*>/g, '')).trim();
-      const seg = uploaderM[1].toLowerCase();
-      const prefix = seg === 'channels' ? 'channel' : seg;
-      let slug = uploaderM[2];
-      try {
-        slug = decodeURIComponent(slug);
-      } catch {}
-      if (uploaderName) {
-        artist = [uploaderName];
-        if (slug) {
-          tagQueries = { [`artist:${uploaderName}`]: `${prefix}:${slug}` };
+    const artist: string[] = [];
+    const character: string[] = [];
+    const seenArtist = new Set<string>();
+    const seenCharacter = new Set<string>();
+    const tagQueries: Record<string, string> = {};
+
+    extractProfileLinks(c, (seg, slug, name) => {
+      if (seg === 'channels' || seg === 'users') {
+        const prefix = seg === 'channels' ? 'channel' : 'user';
+        const key = name.toLowerCase();
+        if (!seenArtist.has(key)) {
+          seenArtist.add(key);
+          artist.push(name);
         }
+        tagQueries[`artist:${name}`] = `${prefix}:${slug}`;
+      } else {
+        const prefix = seg;
+        const key = name.toLowerCase();
+        if (!seenCharacter.has(key)) {
+          seenCharacter.add(key);
+          character.push(name);
+        }
+        tagQueries[`character:${name}`] = `${prefix}:${slug}`;
       }
-    }
+    });
+
+    const cleanGeneralTags = stripDuplicatedPeopleTags(generalTags, [...artist, ...character]);
 
     const previewThumbs =
       generatePornhubSequentialThumbs(poster) ||
@@ -496,13 +684,13 @@ export function parsePornhubHtmlListing(html: string, source: BooruSource): Boor
       rating: 'e',
       tags: {
         artist,
-        character: [],
+        character,
         copyright: [],
-        general: generalTags,
+        general: cleanGeneralTags,
         meta: ['video'],
       },
-      allTags: [...artist, ...generalTags],
-      ...(tagQueries ? { tagQueries } : {}),
+      allTags: [...artist, ...character, ...cleanGeneralTags],
+      ...(Object.keys(tagQueries).length > 0 ? { tagQueries } : {}),
       sourceLink: `${PORNHUB_BASE}/view_video.php?viewkey=${vkey}`,
       fileExt: 'mp4',
       createdAt: new Date().toISOString(),

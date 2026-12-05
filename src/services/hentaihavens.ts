@@ -1335,12 +1335,30 @@ export async function resolveHentaiHavenGalleryDetail(
     // Newest episode first
     episodes.sort((a, b) => b.ep - a.ep);
 
-    const rawGeneral: string[] = [];
     const tagQueries: NonNullable<BooruPost['tagQueries']> = {};
+    const artistTags: string[] = [];
+    const artistKeys = new Set<string>();
+    if (Array.isArray(data.post_authors)) {
+      data.post_authors.forEach((a: any) => {
+        if (typeof a?.name === 'string' && a.name.trim() && !isHentaiHavenSpamTag(a.name)) {
+          const authorName = a.name.trim();
+          const key = authorName.toLowerCase();
+          if (!artistKeys.has(key)) {
+            artistKeys.add(key);
+            artistTags.push(authorName);
+            tagQueries[`artist:${authorName}`] = hentaiHavenTagQuery(authorName, 'artist');
+          }
+          registerHentaiHavenAuthor(a);
+        }
+      });
+    }
+
+    const rawGeneral: string[] = [];
     if (Array.isArray(data.post_genres)) {
       data.post_genres.forEach((g: any) => {
         if (typeof g?.name !== 'string' || !g.name.trim()) return;
         const name = cleanHentaiHavenTags([g.name])[0] ?? g.name.trim();
+        if (artistKeys.has(name.toLowerCase())) return;
         rawGeneral.push(name);
         tagQueries[`general:${name}`] = hentaiHavenTagQuery(g.name);
       });
@@ -1350,19 +1368,13 @@ export async function resolveHentaiHavenGalleryDetail(
         if (typeof t?.name === 'string') rawGeneral.push(...cleanHentaiHavenTags([t.name]));
       });
     }
-    const generalTags = [...new Map(rawGeneral.map((name) => [name.toLowerCase(), name])).values()];
-
-    const artistTags: string[] = [];
-    if (Array.isArray(data.post_authors)) {
-      data.post_authors.forEach((a: any) => {
-        if (typeof a?.name === 'string' && a.name.trim() && !isHentaiHavenSpamTag(a.name)) {
-          const authorName = a.name.trim();
-          artistTags.push(authorName);
-          tagQueries[`artist:${authorName}`] = hentaiHavenTagQuery(authorName, 'artist');
-          registerHentaiHavenAuthor(a);
-        }
-      });
-    }
+    const generalTags = [
+      ...new Map(
+        rawGeneral
+          .filter((name) => !artistKeys.has(name.toLowerCase()))
+          .map((name) => [name.toLowerCase(), name])
+      ).values(),
+    ];
 
     const tags: BooruPost['tags'] = {
       artist: artistTags,

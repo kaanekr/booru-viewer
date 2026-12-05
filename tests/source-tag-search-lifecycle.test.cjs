@@ -204,3 +204,65 @@ test('video detail resolvers provide source tags even while no stream is availab
   assert.deepEqual(Array.from(ph.general), ['retro_costume']);
   assert.deepEqual(Array.from(ph.copyright), ['comedy']);
 });
+
+test('video detail resolvers hydrate artist, character, general, and tagQueries without duplicates', async () => {
+  const xvHtml = `
+    <div class="video-metadata">
+      <ul>
+        <li class="main-uploader"><a href="/channels/life-selector">Life Selector <span class="count">12k</span></a></li>
+        <li><a href="/pornstars/eva_elfie-model">Eva Elfie <span class="navbadge">1M</span></a></li>
+      </ul>
+    </div>
+    <a href="/tags/eva-elfie">Eva Elfie</a>
+    <a href="/tags/retro-costume">Retro Costume</a>
+  `;
+  const phHtml = `
+    <script>
+      var flashvars_1 = {"mediaDefinitions":[{"group":0,"height":1080,"width":1920,"defaultQuality":true,"format":"hls","videoUrl":"https://cdn.example.com/master.m3u8","quality":"1080"}]};
+    </script>
+    <div class="userInfoBlock">
+      <div class="usernameWrap"><a href="/channels/horny-hostel">Horny Hostel</a></div>
+    </div>
+    <div class="video-info-row"></div>
+    <div class="pornstarsWrapper">
+      <a href="/pornstar/leya-desantis">Leya Desantis</a>
+    </div>
+    <div class="tagsWrapper">
+      <a data-label="tag">Leya Desantis</a>
+      <a data-label="tag">Amateur</a>
+    </div>
+    <div class="categoriesWrapper">
+      <a data-label="category">HD Porn</a>
+    </div>
+  `;
+  const { src } = setup(async (url) => {
+    const { hostname } = new URL(url);
+    if (hostname.includes('xvideos')) return new Response(xvHtml);
+    if (hostname.includes('pornhub')) return new Response(phHtml);
+    return new Response('', { status: 404 });
+  });
+
+  const media = src('utils/media.ts');
+  const xv = await media.resolveXVideosVideoUrls({ sourceLink: 'https://www.xvideos.com/video.abcd/test' });
+  assert.deepEqual(Array.from(xv.artist), ['Life Selector']);
+  assert.deepEqual(Array.from(xv.character), ['Eva Elfie']);
+  assert.deepEqual(Array.from(xv.general), ['Retro Costume']);
+  assert.equal(xv.tagQueries['artist:Life Selector'], 'channel:life-selector');
+  assert.equal(xv.tagQueries['character:Eva Elfie'], 'pornstar:eva_elfie-model');
+
+  const phUrls = await media.resolvePornhubVideoUrls({ sourceLink: 'https://www.pornhub.com/view_video.php?viewkey=abc123' });
+  assert.equal(phUrls.hls, 'https://cdn.example.com/master.m3u8');
+  assert.deepEqual(Array.from(phUrls.tags.artist), ['Horny Hostel']);
+  assert.deepEqual(Array.from(phUrls.tags.character), ['Leya Desantis']);
+  assert.deepEqual(Array.from(phUrls.tags.general), ['amateur', 'hd_porn']);
+  assert.equal(phUrls.tagQueries['artist:Horny Hostel'], 'channel:horny-hostel');
+  assert.equal(phUrls.tagQueries['character:Leya Desantis'], 'pornstar:leya-desantis');
+
+  const phTags = await media.resolvePornhubTags(
+    { id: 'ph_abc123', sourceLink: 'https://www.pornhub.com/view_video.php?viewkey=abc123' },
+    new AbortController().signal
+  );
+  assert.deepEqual(Array.from(phTags.artist), ['Horny Hostel']);
+  assert.deepEqual(Array.from(phTags.character), ['Leya Desantis']);
+  assert.equal(phTags.tagQueries['artist:Horny Hostel'], 'channel:horny-hostel');
+});

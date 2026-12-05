@@ -295,10 +295,11 @@ export const PostInfoModal: React.FC<PostInfoModalProps> = React.memo(({
     const addCategoryTags = (tags: unknown, category: TagCategory) => {
       onlyStrings(tags).forEach((t) => {
         const clean = t.trim();
-        const key = post?.tagQueries?.[`${category}:${clean}`] ?? clean.toLowerCase();
-        if (clean && !seen.has(key)) {
+        const norm = clean.toLowerCase();
+        const key = post?.tagQueries?.[`${category}:${clean}`] ?? norm;
+        if (clean && !seen.has(key) && !seenNames.has(norm)) {
           seen.add(key);
-          seenNames.add(clean.toLowerCase());
+          seenNames.add(norm);
           items.push({ name: clean, category });
         }
       });

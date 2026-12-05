@@ -598,6 +598,47 @@ export const ImageViewerModal: React.FC<ImageViewerModalProps> = ({
     },
     [infoSheetTranslateY]
   );
+function dedupeTagsCaseInsensitive(tags: readonly string[] | undefined): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of tags ?? []) {
+    const clean = typeof raw === 'string' ? raw.trim() : '';
+    const key = clean.toLowerCase();
+    if (!clean || seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
+function mergeResolvedTagGroups(
+  existing: BooruPost['tags'] | undefined,
+  incoming: Partial<NonNullable<BooruPost['tags']>>
+): NonNullable<BooruPost['tags']> {
+  const character = dedupeTagsCaseInsensitive([...(incoming.character ?? []), ...(existing?.character ?? [])]);
+  const charKeys = new Set(character.map((t) => t.toLowerCase()));
+  const artist = dedupeTagsCaseInsensitive([...(incoming.artist ?? []), ...(existing?.artist ?? [])]).filter(
+    (t) => !charKeys.has(t.toLowerCase())
+  );
+  const copyright = dedupeTagsCaseInsensitive([...(incoming.copyright ?? []), ...(existing?.copyright ?? [])]);
+  const excluded = new Set([...artist, ...character].map((t) => t.toLowerCase()));
+  const general = dedupeTagsCaseInsensitive([...(incoming.general ?? []), ...(existing?.general ?? [])]).filter(
+    (t) => !excluded.has(t.toLowerCase())
+  );
+  const meta = dedupeTagsCaseInsensitive([...(existing?.meta ?? []), ...(incoming.meta ?? [])]);
+  return { artist, character, copyright, general, meta: meta.length ? meta : ['video'] };
+}
+
+function collectAllTags(tags: NonNullable<BooruPost['tags']>): string[] {
+  return dedupeTagsCaseInsensitive([
+    ...tags.artist,
+    ...tags.character,
+    ...tags.copyright,
+    ...tags.general,
+    ...tags.meta,
+  ]);
+}
+
   const handleTagsResolved = useCallback(
     (
       targetPost: BooruPost,
@@ -623,9 +664,18 @@ export const ImageViewerModal: React.FC<ImageViewerModalProps> = ({
     if (!visible || suspended || !showDetailsSheet || basePost?.sourceId !== 'pornhub' || currentPost !== basePost) return;
     if (basePost.tags?.general?.some((tag) => !/^(duration|views):/i.test(tag))) return;
     const ctrl = new AbortController();
-    void resolvePornhubTags(basePost, ctrl.signal).then((tags) => {
-      if (!ctrl.signal.aborted && tags) {
-        handleTagsResolved(basePost, tags, [...tags.artist, ...tags.copyright, ...tags.general]);
+    void resolvePornhubTags(basePost, ctrl.signal).then((result) => {
+      if (!ctrl.signal.aborted && result) {
+        const { tagQueries: resolvedQueries, ...rawTags } = result;
+        const mergedTags = mergeResolvedTagGroups(basePost.tags, rawTags);
+        const mergedQueries = { ...(basePost.tagQueries ?? {}), ...(resolvedQueries ?? {}) };
+        handleTagsResolved(
+          basePost,
+          mergedTags,
+          collectAllTags(mergedTags),
+          undefined,
+          Object.keys(mergedQueries).length ? mergedQueries : undefined
+        );
       }
     });
     return () => ctrl.abort();
@@ -1220,8 +1270,21 @@ const PostPageItem: React.FC<PostPageItemProps> = React.memo(({
         resolveXVideosVideoUrls(postForResolve, abortCtrl.signal)
           .then((files) => {
             if (alive && files) {
-              if (files.tags?.length) {
-                onTagsResolved?.(post, { ...post.tags, general: files.tags }, [...(post.allTags ?? []), ...files.tags]);
+              const general = files.general?.length ? files.general : files.tags;
+              if (files.artist?.length || files.character?.length || general?.length) {
+                const mergedTags = mergeResolvedTagGroups(post.tags, {
+                  artist: files.artist,
+                  character: files.character,
+                  general,
+                });
+                const mergedQueries = { ...(post.tagQueries ?? {}), ...(files.tagQueries ?? {}) };
+                onTagsResolved?.(
+                  post,
+                  mergedTags,
+                  collectAllTags(mergedTags),
+                  undefined,
+                  Object.keys(mergedQueries).length ? mergedQueries : undefined
+                );
               }
               setResolvedOriginalUrl(files.high || files.low || files.hls || null);
             }
@@ -1231,10 +1294,16 @@ const PostPageItem: React.FC<PostPageItemProps> = React.memo(({
         resolveXHamsterVideoUrls(post, abortCtrl.signal)
           .then((files) => {
             if (alive && files) {
-              if (files.tagGroups) {
-                const tags = { ...files.tagGroups, meta: post.tags?.meta ?? ['video'] };
-                if (!tags.artist.length) tags.artist = post.tags?.artist ?? [];
-                onTagsResolved?.(post, tags, [...tags.artist, ...tags.copyright, ...tags.general]);
+              if (files.tagGroups || (files.tagQueries && Object.keys(files.tagQueries).length)) {
+                const mergedTags = mergeResolvedTagGroups(post.tags, files.tagGroups ?? {});
+                const mergedQueries = { ...(post.tagQueries ?? {}), ...(files.tagQueries ?? {}) };
+                onTagsResolved?.(
+                  post,
+                  mergedTags,
+                  collectAllTags(mergedTags),
+                  undefined,
+                  Object.keys(mergedQueries).length ? mergedQueries : undefined
+                );
               }
               setResolvedOriginalUrl(files.high || files.low || files.hls || null);
             }
@@ -1311,6 +1380,17 @@ const PostPageItem: React.FC<PostPageItemProps> = React.memo(({
         resolvePornhubVideoUrls(post, abortCtrl.signal)
           .then((files) => {
             if (!alive) return;
+            if (files?.tags) {
+              const mergedTags = mergeResolvedTagGroups(post.tags, files.tags);
+              const mergedQueries = { ...(post.tagQueries ?? {}), ...(files.tagQueries ?? {}) };
+              onTagsResolved?.(
+                post,
+                mergedTags,
+                collectAllTags(mergedTags),
+                undefined,
+                Object.keys(mergedQueries).length ? mergedQueries : undefined
+              );
+            }
             const playable = files?.high || files?.hls || files?.low || null;
             if (playable) {
               setResolvedOriginalUrl(playable);

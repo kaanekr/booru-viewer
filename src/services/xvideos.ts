@@ -174,20 +174,127 @@ function parseXVideosProfileHref(href: string): { prefix: string; slug: string }
   return slug ? { prefix, slug } : null;
 }
 
-function extractXVideosUploaderTagQueries(
+function classifyXVideosProfileTag(
+  name: string,
+  href: string | undefined
+): {
+  artist: string[];
+  character: string[];
+  tagQueries?: Record<string, string>;
+} {
+  if (!name) return { artist: [], character: [] };
+  const parsed = href ? parseXVideosProfileHref(decodeScriptValue(decodeEntities(href))) : null;
+  if (parsed && (parsed.prefix === 'pornstar' || parsed.prefix === 'model')) {
+    return {
+      artist: [],
+      character: [name],
+      tagQueries: { [`character:${name}`]: `${parsed.prefix}:${parsed.slug}` },
+    };
+  }
+  return {
+    artist: [name],
+    character: [],
+    ...(parsed ? { tagQueries: { [`artist:${name}`]: `${parsed.prefix}:${parsed.slug}` } } : {}),
+  };
+}
+
+function extractXVideosUploaderProfile(
   chunk: string,
   channelName: string
-): Record<string, string> | undefined {
-  if (!channelName) return undefined;
+): {
+  artist: string[];
+  character: string[];
+  tagQueries?: Record<string, string>;
+} {
+  if (!channelName) return { artist: [], character: [] };
   const hrefM =
     chunk.match(
       /<a\b[^>]*\bhref=["']([^"']*\/(?:channels|amateur-channels|pornstars|models|profiles)\/[^"']+)["'][^>]*>(?:\s*<span\b[^>]*class=["'][^"']*\bname\b[^"']*["'][^>]*>)?/i
     ) ||
     chunk.match(/\bhref=["']([^"']*\/(?:channels|amateur-channels|pornstars|models|profiles)\/[^"']+)["']/i);
-  if (!hrefM) return undefined;
-  const parsed = parseXVideosProfileHref(decodeEntities(hrefM[1]));
-  if (!parsed) return undefined;
-  return { [`artist:${channelName}`]: `${parsed.prefix}:${parsed.slug}` };
+  return classifyXVideosProfileTag(channelName, hrefM?.[1]);
+}
+
+export interface XVideosDetailMetadata {
+  artist: string[];
+  character: string[];
+  general: string[];
+  tagQueries: Record<string, string>;
+}
+
+/**
+ * Extracts channel/uploader (artist), pornstar/model (character), general tags,
+ * and exact `tagQueries` from an XVideos video detail page HTML.
+ */
+export function parseXVideosDetailMetadata(html: string): XVideosDetailMetadata {
+  const artist: string[] = [];
+  const character: string[] = [];
+  const tagQueries: Record<string, string> = {};
+  if (!html) return { artist, character, general: [], tagQueries };
+
+  const seenArtist = new Set<string>();
+  const seenCharacter = new Set<string>();
+  const addUnique = (list: string[], seen: Set<string>, value: string) => {
+    const key = value.toLowerCase();
+    if (!value || seen.has(key)) return;
+    seen.add(key);
+    list.push(value);
+  };
+
+  // Scope profile/uploader extraction to the video-metadata block so related
+  // video cards below the player are not scraped.
+  const metaMatch = html.match(
+    /<div\b[^>]*class="[^"]*\bvideo-metadata\b[^"]*"[^>]*>([\s\S]*?)<\/ul>/i
+  );
+  const metaScope = metaMatch ? metaMatch[1] : '';
+
+  const extractLinkLabel = (innerHtml: string): string => {
+    const cleaned = innerHtml
+      .replace(/<span\b[^>]*class="[^"]*\b(?:count|navbadge)\b[^"]*"[^>]*>[\s\S]*?<\/span>/gi, '')
+      .replace(/<[^>]*>/g, '');
+    return decodeEntities(cleaned).replace(/\s+/g, ' ').trim();
+  };
+
+  if (metaScope) {
+    const profileLinks =
+      /<a\b[^>]*\bhref=(['"])([^'"]*\/(?:channels|amateur-channels|pornstars|models|profiles)\/[^'"]+)\1[^>]*>([\s\S]*?)<\/a>/gi;
+    for (const m of metaScope.matchAll(profileLinks)) {
+      const label = extractLinkLabel(m[3]);
+      if (!label) continue;
+      const parsed = parseXVideosProfileHref(decodeEntities(m[2]));
+      if (!parsed) continue;
+      if (parsed.prefix === 'pornstar' || parsed.prefix === 'model') {
+        addUnique(character, seenCharacter, label);
+        tagQueries[`character:${label}`] = `${parsed.prefix}:${parsed.slug}`;
+      } else {
+        addUnique(artist, seenArtist, label);
+        tagQueries[`artist:${label}`] = `${parsed.prefix}:${parsed.slug}`;
+      }
+    }
+
+    // Fallback for root-slug main-uploader links like <li class="main-uploader"><a href="/lifeselector">
+    const mainUploaderM = metaScope.match(
+      /<li\b[^>]*class="[^"]*\bmain-uploader\b[^"]*"[^>]*>[\s\S]*?<a\b[^>]*\bhref=(['"])([^'"]+)\1[^>]*>([\s\S]*?)<\/a>/i
+    );
+    if (mainUploaderM) {
+      const label = extractLinkLabel(mainUploaderM[3]);
+      const href = decodeEntities(mainUploaderM[2]);
+      const parsed = parseXVideosProfileHref(href);
+      if (label && (!parsed || (parsed.prefix !== 'pornstar' && parsed.prefix !== 'model'))) {
+        if (!seenCharacter.has(label.toLowerCase())) {
+          addUnique(artist, seenArtist, label);
+          if (parsed) {
+            tagQueries[`artist:${label}`] = `${parsed.prefix}:${parsed.slug}`;
+          }
+        }
+      }
+    }
+  }
+
+  const excluded = new Set<string>([...seenArtist, ...seenCharacter]);
+  const general = parseXVideosTags(html).filter((t) => !excluded.has(t.toLowerCase()));
+
+  return { artist, character, general, tagQueries };
 }
 
 export function parseXVideosChannelJson(data: any, fallbackChannel?: string): BooruPost[] {
@@ -234,15 +341,13 @@ export function parseXVideosChannelJson(data: any, fallbackChannel?: string): Bo
         ? v.uploader
         : fallbackChannel || '';
     const channelName = channelRaw ? decodeEntities(channelRaw).trim() : '';
-    const artist = channelName ? [channelName] : [];
-
-    let tagQueries: Record<string, string> | undefined;
-    if (channelName && typeof v.pu === 'string') {
-      const parsed = parseXVideosProfileHref(decodeScriptValue(v.pu));
-      if (parsed) {
-        tagQueries = { [`artist:${channelName}`]: `${parsed.prefix}:${parsed.slug}` };
-      }
-    }
+    const uploader = classifyXVideosProfileTag(
+      channelName,
+      typeof v.pu === 'string' ? v.pu : undefined
+    );
+    const artist = uploader.artist;
+    const character = uploader.character;
+    const tagQueries = uploader.tagQueries;
 
     const sourceLink = normalizeUrl(v.u ?? v.url) || `${XVIDEOS_BASE}/video${rawId}/_`;
     const duration = typeof v.d === 'string' ? decodeEntities(v.d).trim() : '';
@@ -266,12 +371,12 @@ export function parseXVideosChannelJson(data: any, fallbackChannel?: string): Bo
       favCount: 0,
       tags: {
         artist,
-        character: [],
+        character,
         copyright: [],
         general,
         meta: ['video'],
       },
-      allTags: [...artist, ...general],
+      allTags: [...artist, ...character, ...general],
       ...(tagQueries ? { tagQueries } : {}),
       sourceLink,
       fileExt: 'mp4',
@@ -351,8 +456,10 @@ export function parseXVideosListing(html: string, source: BooruSource): BooruPos
     const width = Math.round((height * 16) / 9);
 
     const href = decodeEntities(hrefM[1]);
-    const artist = profile ? [profile] : [];
-    const tagQueries = extractXVideosUploaderTagQueries(c, profile);
+    const uploader = extractXVideosUploaderProfile(c, profile);
+    const artist = uploader.artist;
+    const character = uploader.character;
+    const tagQueries = uploader.tagQueries;
 
     seen.add(dataId);
     posts.push({
@@ -376,12 +483,12 @@ export function parseXVideosListing(html: string, source: BooruSource): BooruPos
       favCount: 0,
       tags: {
         artist,
-        character: [],
+        character,
         copyright: [],
         general: [],
         meta: ['video'],
       },
-      allTags: [...artist],
+      allTags: [...artist, ...character],
       ...(tagQueries ? { tagQueries } : {}),
       sourceLink: `${base}${href}`,
       fileExt: 'mp4',
@@ -451,8 +558,10 @@ export function parseXVideosListing(html: string, source: BooruSource): BooruPos
       if (Number.isFinite(q) && q >= 144 && q <= 2160) height = q;
     }
     const width = Math.round((height * 16) / 9);
-    const artist = profile ? [profile] : [];
-    const tagQueries = extractXVideosUploaderTagQueries(c, profile);
+    const uploader = extractXVideosUploaderProfile(c, profile);
+    const artist = uploader.artist;
+    const character = uploader.character;
+    const tagQueries = uploader.tagQueries;
 
     seen.add(key);
     posts.push({
@@ -473,12 +582,12 @@ export function parseXVideosListing(html: string, source: BooruSource): BooruPos
       favCount: 0,
       tags: {
         artist,
-        character: [],
+        character,
         copyright: [],
         general: [],
         meta: ['video'],
       },
-      allTags: [...artist],
+      allTags: [...artist, ...character],
       ...(tagQueries ? { tagQueries } : {}),
       sourceLink: `${base}${href}`,
       fileExt: 'mp4',

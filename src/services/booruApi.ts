@@ -1712,11 +1712,18 @@ export class BooruApiService {
       const previewFallback = coverUrls.find((url) => url !== previewThumb);
       const sampleMedia = sdUrl || silentUrl || fullVideo;
 
+      const artistTags = typeof g.userName === 'string' && g.userName ? [g.userName] : [];
+      const artistNorms = new Set(
+        artistTags.flatMap((a) => {
+          const lower = a.trim().toLowerCase();
+          return lower ? [lower, lower.replace(/\s+/g, '_')] : [];
+        })
+      );
       const rawTags = Array.isArray(g.tags) ? g.tags : [];
       const generalTags = rawTags
         .filter((t: any) => typeof t === 'string')
-        .map((t: string) => t.toLowerCase().replace(/\s+/g, '_'));
-      const artistTags = typeof g.userName === 'string' && g.userName ? [g.userName] : [];
+        .map((t: string) => t.toLowerCase().replace(/\s+/g, '_'))
+        .filter((t: string) => t && !artistNorms.has(t));
       const metaTags = ['video', ...(g.hasAudio ? ['sound'] : [])];
       const allTags = Array.from(new Set([...artistTags, ...generalTags, ...metaTags]));
       const nicheIds: string[] = Array.isArray(g.niches)
@@ -2748,6 +2755,12 @@ export class BooruApiService {
 
         const artistName = p.creatorName || creator?.name;
         const artist = artistName ? [artistName] : [];
+        const artistNorms = new Set(
+          artist.flatMap((a) => {
+            const lower = String(a).trim().toLowerCase();
+            return lower ? [lower, lower.replace(/\s+/g, '_')] : [];
+          })
+        );
         const serviceName = p.service || creator?.service;
         const creatorId = p.creatorId || creator?.id;
         const copyright = serviceName ? [serviceName] : [];
@@ -2756,7 +2769,7 @@ export class BooruApiService {
             Array.isArray(p.tags)
               ? p.tags.map((t: any) =>
                   typeof t === 'string' ? t : t && (typeof t.slug === 'string' ? t.slug : typeof t.label === 'string' ? t.label : '')
-                ).filter(Boolean)
+                ).filter((t: string) => Boolean(t) && !artistNorms.has(t.trim().toLowerCase()))
               : []
           )
         );

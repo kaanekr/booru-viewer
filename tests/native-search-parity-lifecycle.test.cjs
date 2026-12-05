@@ -356,3 +356,406 @@ test('HentaiHaven populates post_authors tagQueries and sorts tagged searches by
     ]
   );
 });
+
+test('Pornhub Webmasters places pornstars in tags.character (GREEN) with pornstar: tagQueries and never tags.artist', () => {
+  const { src, source } = setup(async () => new Response(''));
+  const { mapPornhubVideoToPost, parsePornhubVideoTags } = src('services/pornhub.ts');
+  const { sourceTagQuery } = src('utils/tagSearch.ts');
+  const ph = source('pornhub');
+
+  const video = {
+    video_id: 'ph_wm_1',
+    title: 'Webmasters Test',
+    url: 'https://www.pornhub.com/view_video.php?viewkey=ph_wm_1',
+    thumb: 'https://img.test/ph.jpg',
+    pornstars: [{ pornstar_name: 'Eva Elfie' }, { pornstar_name: 'Leya Desantis' }],
+    tags: [{ tag_name: 'Eva Elfie' }, { tag_name: 'Cosplay' }],
+    categories: [{ category: 'Amateur' }],
+  };
+
+  const parsed = parsePornhubVideoTags(video);
+  assert.deepEqual(Array.from(parsed.artist), []);
+  assert.deepEqual(Array.from(parsed.character), ['eva_elfie', 'leya_desantis']);
+  assert.ok(!parsed.general.includes('eva_elfie'), 'pornstar should not be duplicated in general');
+  assert.ok(parsed.general.includes('cosplay'));
+
+  const post = mapPornhubVideoToPost(video, ph);
+  assert.deepEqual(Array.from(post.tags.artist), []);
+  assert.deepEqual(Array.from(post.tags.character), ['eva_elfie', 'leya_desantis']);
+  assert.equal(post.tagQueries['character:eva_elfie'], 'pornstar:eva-elfie');
+  assert.equal(post.tagQueries['character:leya_desantis'], 'pornstar:leya-desantis');
+  assert.ok(!post.tags.general.includes('eva_elfie'));
+
+  const charQuery = sourceTagQuery('pornhub', 'Eva Elfie', 'character');
+  assert.ok(charQuery.startsWith('pornstar:'), `Expected pornstar: prefix, got ${charQuery}`);
+  assert.ok(!charQuery.startsWith('channel:'));
+});
+
+test('Pornhub HTML listing, detail metadata, and resolvePornhubTags separate channels (artist) and pornstars/models (character)', async () => {
+  const detailHtml = `
+    <div class="userInfoBlock">
+      <div class="usernameWrap"><a href="/channels/horny-hostel">Horny Hostel</a></div>
+    </div>
+    <div class="userActions"></div>
+    <div class="pornstarsWrapper">
+      <a href="/pornstar/leya-desantis">Leya Desantis</a>
+      <a href="/model/sumiko-smile">Sumiko Smile</a>
+    </div>
+    <div class="tagsWrapper">
+      <a href="/video?c=1" data-label="tag">Horny Hostel</a>
+      <a href="/video?c=2" data-label="tag">Leya Desantis</a>
+      <a href="/video?c=3" data-label="tag">Amateur</a>
+    </div>
+    <div class="categoriesWrapper">
+      <a href="/video?c=4" data-label="category">HD Porn</a>
+    </div>
+  `;
+
+  const { src, source } = setup(async (url) => {
+    if (String(url).includes('view_video.php')) {
+      return new Response(detailHtml);
+    }
+    return new Response('');
+  }, {
+    '../services/storage': { ImageQuality: {} },
+    '../services/siteSession': { getSiteCookieHeader: () => '' },
+  });
+
+  const { parsePornhubHtmlListing, parsePornhubDetailMetadata } = src('services/pornhub.ts');
+  const { resolvePornhubTags } = src('utils/media.ts');
+  const ph = source('pornhub');
+
+  const listingHtml = `
+    <ul>
+      <li class="pcVideoListItem js-pop videoblock" data-video-vkey="ph_c1">
+        <a href="/view_video.php?viewkey=ph_c1" title="Channel Vid"><img src="https://img.test/1.jpg"></a>
+        <div class="usernameWrap"><a href="/channels/mom-comes-first">Mom Comes First</a></div>
+      </li>
+      <li class="pcVideoListItem js-pop videoblock" data-video-vkey="ph_p1">
+        <a href="/view_video.php?viewkey=ph_p1" title="Pornstar Vid"><img src="https://img.test/2.jpg"></a>
+        <div class="usernameWrap"><a href="/pornstar/eva-elfie">Eva Elfie</a></div>
+      </li>
+      <li class="pcVideoListItem js-pop videoblock" data-video-vkey="ph_m1">
+        <a href="/view_video.php?viewkey=ph_m1" title="Model Vid"><img src="https://img.test/3.jpg"></a>
+        <div class="usernameWrap"><a href="/model/sumiko-smile">Sumiko Smile</a></div>
+      </li>
+    </ul>
+  `;
+
+  const listing = parsePornhubHtmlListing(listingHtml, ph);
+  assert.equal(listing.length, 3);
+  assert.deepEqual(Array.from(listing[0].tags.artist), ['Mom Comes First']);
+  assert.deepEqual(Array.from(listing[0].tags.character), []);
+  assert.equal(listing[0].tagQueries['artist:Mom Comes First'], 'channel:mom-comes-first');
+  assert.ok(!listing[0].tags.general.includes('Mom Comes First'));
+
+  assert.deepEqual(Array.from(listing[1].tags.artist), []);
+  assert.deepEqual(Array.from(listing[1].tags.character), ['Eva Elfie']);
+  assert.equal(listing[1].tagQueries['character:Eva Elfie'], 'pornstar:eva-elfie');
+  assert.ok(!listing[1].tags.general.includes('Eva Elfie'));
+
+  assert.deepEqual(Array.from(listing[2].tags.artist), []);
+  assert.deepEqual(Array.from(listing[2].tags.character), ['Sumiko Smile']);
+  assert.equal(listing[2].tagQueries['character:Sumiko Smile'], 'model:sumiko-smile');
+  assert.ok(!listing[2].tags.general.includes('Sumiko Smile'));
+
+  const meta = parsePornhubDetailMetadata(detailHtml);
+  assert.equal(meta.channels[0].name, 'Horny Hostel');
+  assert.equal(meta.channels[0].kind, 'channel');
+  assert.equal(meta.pornstars.length, 2);
+
+  const resolved = await resolvePornhubTags(
+    { id: 'ph_d1', sourceId: 'pornhub', sourceLink: 'https://www.pornhub.com/view_video.php?viewkey=ph_d1' },
+    new AbortController().signal
+  );
+  assert.deepEqual(Array.from(resolved.artist), ['Horny Hostel']);
+  assert.deepEqual(Array.from(resolved.character), ['Leya Desantis', 'Sumiko Smile']);
+  assert.equal(resolved.tagQueries['artist:Horny Hostel'], 'channel:horny-hostel');
+  assert.equal(resolved.tagQueries['character:Leya Desantis'], 'pornstar:leya-desantis');
+  assert.equal(resolved.tagQueries['character:Sumiko Smile'], 'model:sumiko-smile');
+  assert.ok(!resolved.general.includes('Horny Hostel'));
+  assert.ok(!resolved.general.includes('Leya Desantis'));
+  assert.ok(resolved.general.includes('amateur'));
+  assert.ok(resolved.general.includes('hd_porn'));
+});
+
+test('XVideos & XHamster route channels/creators to artist (RED), pornstars/models to character (GREEN), and exclude them from general', () => {
+  const { src, source } = setup(async () => new Response(''));
+  const { parseXVideosListing, parseXVideosDetailMetadata } = src('services/xvideos.ts');
+  const { parseXhamsterListing, parseXhamsterDetail } = src('services/xhamster.ts');
+
+  const xvListingHtml = `
+    <div id="video_1" data-id="1">
+      <a href="/video.kmb1/clip1"><img src="https://img.test/xv1.jpg"></a>
+      <a href="/channels/life-selector"><span class="name">Life Selector</span></a>
+    </div>
+    <div id="video_2" data-id="2">
+      <a href="/video.kmb2/clip2"><img src="https://img.test/xv2.jpg"></a>
+      <a href="/pornstars/eva_elfie-model"><span class="name">Eva Elfie</span></a>
+    </div>
+  `;
+  const xvPosts = parseXVideosListing(xvListingHtml, source('xvideos'));
+  assert.deepEqual(Array.from(xvPosts[0].tags.artist), ['Life Selector']);
+  assert.equal(xvPosts[0].tagQueries['artist:Life Selector'], 'channel:life-selector');
+  assert.deepEqual(Array.from(xvPosts[1].tags.character), ['Eva Elfie']);
+  assert.equal(xvPosts[1].tagQueries['character:Eva Elfie'], 'pornstar:eva_elfie-model');
+
+  const xvDetailHtml = `
+    <div class="video-metadata">
+      <ul>
+        <li class="main-uploader"><a href="/channels/life-selector"><span class="name">Life Selector</span><span class="count">1.2M</span></a></li>
+        <li><a href="/pornstars/eva_elfie-model"><span class="name">Eva Elfie</span><span class="navbadge">900K</span></a></li>
+        <li><a href="/models/sumiko-smile"><span class="name">Sumiko Smile</span></a></li>
+      </ul>
+      <div class="video-tags-list">
+        <a href="/tags/life-selector">Life Selector</a>
+        <a href="/tags/eva-elfie">Eva Elfie</a>
+        <a href="/tags/blonde">Blonde</a>
+      </div>
+    </div>
+  `;
+  const xvMeta = parseXVideosDetailMetadata(xvDetailHtml);
+  assert.deepEqual(Array.from(xvMeta.artist), ['Life Selector']);
+  assert.deepEqual(Array.from(xvMeta.character), ['Eva Elfie', 'Sumiko Smile']);
+  assert.equal(xvMeta.tagQueries['artist:Life Selector'], 'channel:life-selector');
+  assert.equal(xvMeta.tagQueries['character:Eva Elfie'], 'pornstar:eva_elfie-model');
+  assert.equal(xvMeta.tagQueries['character:Sumiko Smile'], 'model:sumiko-smile');
+  assert.ok(!xvMeta.general.includes('Life Selector'));
+  assert.ok(!xvMeta.general.includes('Eva Elfie'));
+  assert.ok(xvMeta.general.includes('Blonde'));
+
+  const xhListingHtml = `
+    <div data-video-id="101"><a href="/videos/v-101" data-role="thumb-link"></a><img src="https://img.test/101.jpg"><a class="video-uploader__name" href="/creators/only-tarts">Only Tarts</a></div>
+    <div data-video-id="102"><a href="/videos/v-102" data-role="thumb-link"></a><img src="https://img.test/102.jpg"><a class="video-uploader__name" href="/pornstars/eva-elfie">Eva Elfie</a></div>
+  `;
+  const xhPosts = parseXhamsterListing(xhListingHtml, source('xhamster'));
+  assert.deepEqual(Array.from(xhPosts[0].tags.artist), ['Only Tarts']);
+  assert.equal(xhPosts[0].tagQueries['artist:Only Tarts'], 'creator:only-tarts');
+  assert.deepEqual(Array.from(xhPosts[1].tags.character), ['Eva Elfie']);
+  assert.equal(xhPosts[1].tagQueries['character:Eva Elfie'], 'pornstar:eva-elfie');
+
+  const xhDetailHtml = `
+    <script id="initials-script">window.initials=${JSON.stringify({
+      videoModel: {
+        mp4File: 'https://cdn.test/v.mp4',
+      },
+      videoTagsComponent: {
+        tags: [
+          { name: 'Only Tarts', url: 'https://xhamster.com/channels/only-tarts', isChannel: true },
+          { name: 'Eva Elfie', url: 'https://xhamster.com/pornstars/eva-elfie', isPornstar: true },
+          { name: 'Only Tarts' },
+          { name: 'Eva Elfie' },
+          { name: 'POV' },
+        ],
+      },
+    })};</script>
+  `;
+  const xhDetail = parseXhamsterDetail(xhDetailHtml);
+  assert.deepEqual(Array.from(xhDetail.tagGroups.artist), ['Only Tarts']);
+  assert.deepEqual(Array.from(xhDetail.tagGroups.character), ['Eva Elfie']);
+  assert.equal(xhDetail.tagQueries['artist:Only Tarts'], 'channel:only-tarts');
+  assert.equal(xhDetail.tagQueries['character:Eva Elfie'], 'pornstar:eva-elfie');
+  assert.ok(!xhDetail.tagGroups.general.includes('Only Tarts'));
+  assert.ok(!xhDetail.tagGroups.general.includes('Eva Elfie'));
+  assert.ok(xhDetail.tagGroups.general.includes('POV'));
+});
+
+test('Sex.com, RedGifs, Cum.st, HentaiHaven, and nhentai place creators/studios in tags.artist (RED) without general duplicates', async () => {
+  const { api, src, source, filter } = setup(async (url) => {
+    const s = String(url);
+    if (s.includes('cum.st')) {
+      return Response.json({
+        posts: [
+          {
+            id: 'c1',
+            creatorName: 'AliceCreator',
+            service: 'onlyfans',
+            tags: ['AliceCreator', 'cosplay'],
+            attachments: [{ sha256: 'abc', kind: 'image' }],
+          },
+        ],
+      });
+    }
+    return new Response('{}');
+  });
+
+  // RedGifs
+  api.fetchRedGifsApi = async (url) => {
+    if (String(url).includes('/auth/temporary')) return Response.json({ token: 'tok' });
+    return Response.json({
+      gifs: [{ id: 'rg1', userName: 'te55', tags: ['te55', 'cosplay'], urls: { hd: 'https://x/1.mp4', thumbnail: 'https://x/1.jpg' } }],
+    });
+  };
+  const rgPosts = await api.fetchPostsWithFilter(filter([]), 1, 20, source('redgifs'));
+  assert.deepEqual(Array.from(rgPosts[0].tags.artist), ['te55']);
+  assert.ok(!rgPosts[0].tags.general.includes('te55'), 'RedGifs should not duplicate artist in general');
+  assert.ok(rgPosts[0].tags.general.includes('cosplay'));
+
+  // Cum.st
+  const { sourceTagQuery } = src('utils/tagSearch.ts');
+  const cumPosts = await api.fetchPostsWithFilter(filter([]), 1, 20, source('cumst'));
+  assert.deepEqual(Array.from(cumPosts[0].tags.artist), ['AliceCreator']);
+  assert.equal(sourceTagQuery('cumst', 'AliceCreator', 'artist'), 'creator:AliceCreator');
+  assert.ok(!cumPosts[0].tags.general.includes('AliceCreator'), 'Cum.st should not duplicate creator in general');
+  assert.ok(cumPosts[0].tags.general.includes('cosplay'));
+
+  // Sex.com
+  const { parseSexComListing } = src('services/sexcom.ts');
+  const sexPosts = parseSexComListing(
+    '<div data-testid="video-card" data-analytics-video_id="77">' +
+      '<a href="/en/videos/77-clip"><img alt="Clip 77" src="https://images.sxccdn.com/videos/1/77/thumbnail.1.jpg.webp"></a>' +
+      '<a data-testid="video-link-to-source-channel" href="/en/channels/8741">Studio8741</a></div>',
+    source('sexcom')
+  );
+  assert.deepEqual(Array.from(sexPosts[0].tags.artist), ['Studio8741']);
+  assert.equal(sexPosts[0].tagQueries['artist:Studio8741'], 'channel:8741');
+  assert.ok(!sexPosts[0].tags.general.includes('Studio8741'));
+
+  // HentaiHaven
+  const hhHandler = async (url) => {
+    const s = String(url);
+    if (s.includes('/warden')) return Response.json({ success: true, data: { token: 't' } });
+    if (s.includes('/hentai/9')) {
+      return Response.json({
+        success: true,
+        data: {
+          post_ID: 9,
+          post_name: 'hh-test',
+          post_title: 'HH Test',
+          post_authors: [{ name: 'Bunnywalker', slug: 'bunnywalker' }],
+          post_genres: [{ name: 'Bunnywalker', slug: 'bunnywalker' }, { name: 'Uncensored', slug: 'uncensored' }],
+          episodes: [],
+        },
+      });
+    }
+    return new Response('');
+  };
+  const hhLoader = createLoader(
+    { './proxyService': { proxyService: { fetchWithFallback: hhHandler } } },
+    { fetch: hhHandler, console: { log() {}, warn() {}, error() {} } }
+  );
+  const { resolveHentaiHavenGalleryDetail } = hhLoader(path.join(SRC, 'services/hentaihavens.ts'));
+  const hhDetail = await resolveHentaiHavenGalleryDetail({ id: 'hh_9' });
+  assert.deepEqual(Array.from(hhDetail.tags.artist), ['Bunnywalker']);
+  assert.equal(hhDetail.tagQueries['artist:Bunnywalker'], 'artist:bunnywalker');
+  assert.ok(!hhDetail.tags.general.includes('Bunnywalker'), 'HentaiHaven should exclude studio from general');
+  assert.ok(hhDetail.tags.general.includes('Uncensored'));
+
+  // nhentai
+  const { parseNHentaiV2DetailTags } = src('services/nhentai.ts');
+  const nhGrouped = parseNHentaiV2DetailTags(
+    JSON.stringify({
+      tags: [
+        { type: 'artist', name: 'alp' },
+        { type: 'group', name: 'circle_a' },
+        { type: 'character', name: 'frieren' },
+        { type: 'tag', name: 'sole_female' },
+      ],
+    })
+  );
+  assert.deepEqual(Array.from(nhGrouped.tags.artist), ['alp', 'circle_a']);
+  assert.deepEqual(Array.from(nhGrouped.tags.character), ['frieren']);
+  assert.equal(nhGrouped.tagQueries['artist:alp'], 'artist:"alp"');
+  assert.equal(nhGrouped.tagQueries['artist:circle_a'], 'group:"circle_a"');
+  assert.equal(nhGrouped.tagQueries['character:frieren'], 'character:"frieren"');
+  assert.ok(!nhGrouped.tags.general.includes('alp'));
+  assert.ok(!nhGrouped.tags.general.includes('circle_a'));
+  assert.ok(nhGrouped.tags.general.includes('sole_female'));
+});
+
+test('PostInfoModal suppresses general duplicate when the same tag name exists in artist or character', () => {
+  const React = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    Fragment: 'Fragment',
+    memo: (fn) => fn,
+    useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
+    useEffect: () => {},
+    useRef: (init) => ({ current: init }),
+    useMemo: (fn) => fn(),
+    useCallback: (fn) => fn,
+  };
+  const stub = (name) => name;
+  const loader = createLoader({
+    react: {
+      __esModule: true,
+      default: React,
+      ...React,
+    },
+    'react-native': {
+      Animated: { Value: function () { return { interpolate: () => 0 }; }, timing: () => ({ start: () => {} }), spring: () => ({ start: () => {} }), View: 'AnimatedView' },
+      Linking: { openURL: async () => {} },
+      Modal: 'Modal',
+      PanResponder: { create: () => ({ panHandlers: {} }) },
+      ScrollView: 'ScrollView',
+      StyleSheet: { create: (s) => s, hairlineWidth: 1 },
+      Text: 'Text',
+      TouchableOpacity: 'TouchableOpacity',
+      TouchableWithoutFeedback: 'TouchableWithoutFeedback',
+      useWindowDimensions: () => ({ width: 400, height: 800 }),
+      View: 'View',
+    },
+    'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
+    'lucide-react-native': new Proxy({}, { get: (_, k) => stub(String(k)) }),
+    'expo-haptics': { impactAsync: async () => {}, ImpactFeedbackStyle: { Medium: 'Medium' } },
+    'expo-clipboard': { setStringAsync: async () => {} },
+    '../services/storage': { StorageService: { getImageQuality: async () => 'high' }, ImageQuality: {} },
+    '../services/hentaihavens': { isHentaiHavenOfficialGenre: () => false },
+    '../utils/tagSearch': { sourceTagQuery: (_src, name) => name },
+    '../utils/media': { resolveRealDimensions: async () => null },
+  });
+
+  const { PostInfoModal } = loader(path.join(SRC, 'components/PostInfoModal.tsx'));
+  const tree = PostInfoModal({
+    visible: true,
+    post: {
+      id: 'ph_1',
+      sourceId: 'pornhub',
+      tags: {
+        copyright: [],
+        character: ['Eva Elfie'],
+        artist: ['Only Tarts'],
+        general: ['Only Tarts', 'Eva Elfie', 'Cosplay'],
+        meta: ['video'],
+      },
+      allTags: ['Only Tarts', 'Eva Elfie', 'Cosplay'],
+      tagQueries: {
+        'artist:Only Tarts': 'channel:only-tarts',
+        'character:Eva Elfie': 'pornstar:eva-elfie',
+      },
+    },
+    onClose: () => {},
+    onTagPress: () => {},
+    onExcludeTag: () => {},
+    onWhitelistTag: () => {},
+    onBlacklistTag: () => {},
+    blacklistedTags: [],
+    whitelistedTags: [],
+    excludedTags: [],
+  });
+
+  const renderedTags = [];
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      node.forEach(walk);
+      return;
+    }
+    if (node.type === 'Text' && Array.isArray(node.props?.style)) {
+      const colorObj = node.props.style.find((s) => s && typeof s === 'object' && 'color' in s);
+      if (colorObj && typeof node.children?.[0] === 'string') {
+        renderedTags.push({ name: node.children[0], color: colorObj.color });
+      }
+    }
+    if (node.children) walk(node.children);
+  };
+  walk(tree);
+
+  assert.deepEqual(
+    renderedTags.filter((t) => ['Eva Elfie', 'Only Tarts', 'Cosplay'].includes(t.name)),
+    [
+      { name: 'Eva Elfie', color: '#7EE787' },
+      { name: 'Only Tarts', color: '#FF7B72' },
+      { name: 'Cosplay', color: '#58A6FF' },
+    ]
+  );
+});
